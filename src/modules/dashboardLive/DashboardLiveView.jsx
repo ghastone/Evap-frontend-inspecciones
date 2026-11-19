@@ -19,6 +19,14 @@ const emptyData = {
   topCalidad: [{ nombre: 'Sin registros', pct: 0, lim1: 0, lim2: 0 }],
   topCondicion: [{ nombre: 'Sin registros', pct: 0, lim1: 0, lim2: 0 }]
 };
+// Validacion del catalogo maestro de Ajustes. El snapshot del proceso solo sirve
+// como respaldo temporal si el servidor de parametros no responde.
+const catalogoCalificacionValido = parametros =>
+  Array.isArray(parametros?.calidad) &&
+  Array.isArray(parametros?.condicion) &&
+  parametros.calidad.some(p => p.nombre === 'Sumatoria de calidad') &&
+  parametros.condicion.some(p => p.nombre === 'Sumatoria de condición');
+
 function BarraTolerancia({ nombre, pct, lim1, lim2 }) {
   const pctZona1 = 100 / 3;
   const pctZona2 = 100 / 3;
@@ -48,13 +56,13 @@ function BarraTolerancia({ nombre, pct, lim1, lim2 }) {
   const formatNum = (n) => n.toFixed(1).replace('.', ',');
   const transicionBarra = 'width 620ms cubic-bezier(0.16,1,0.3,1)';
   return (
-    <div className="grid grid-cols-12 gap-2 h-[38px] shrink-0">
-      <div className="col-span-5 h-full flex items-center pr-2" title={nombre}>
-        <span className="text-[12px] lg:text-[15px] truncate leading-tight w-full font-medium text-[#000000]">
+    <div className="grid grid-cols-[36%_64%] gap-2 h-[38px] shrink-0">
+      <div className="h-full flex items-center pr-2" title={nombre}>
+        <span className="text-[13px] lg:text-[16px] truncate leading-tight w-full font-medium text-[#000000]">
           {nombre}
         </span>
       </div>
-      <div className="col-span-7 relative flex flex-col justify-center">
+      <div className="relative flex flex-col justify-center">
         <div className="relative h-[16px] w-full rounded-full overflow-hidden flex gap-[2px] bg-[#f8fafc] shadow-inner border border-[#f1f5f9]">
           <div className="bg-[#e0e7ff] h-full relative" style={{ width: `${pctZona1}%` }}>
             <div className="absolute top-0 left-0 h-full bg-gradient-to-r from-[#60a5fa] to-[#3b82f6]" style={{ width: `${anim.w1}%`, transition: transicionBarra }}></div>
@@ -70,7 +78,7 @@ function BarraTolerancia({ nombre, pct, lim1, lim2 }) {
               className="absolute top-0 left-0 h-full flex items-center justify-end pr-2"
               style={{ width: `${anim.visual}%`, minWidth: '45px', transition: transicionBarra }}
             >
-              <span className="text-white text-[10px] lg:text-[11px] font-bold leading-none drop-shadow-md z-10">
+              <span className="text-white text-[11px] lg:text-[12px] font-bold leading-none drop-shadow-md z-10">
                 {formatNum(pct)}%
               </span>
             </div>
@@ -78,12 +86,12 @@ function BarraTolerancia({ nombre, pct, lim1, lim2 }) {
         </div>
         <div className="relative h-4 mt-0.5 w-full">
           <div className="absolute -translate-x-1/2 flex flex-col items-center" style={{ left: `${pctZona1}%`, top: '-2px' }}>
-            <div className="w-0 h-0 border-l-[3px] border-l-transparent border-r-[3px] border-r-transparent border-b-[4px] border-b-[#94a3b8]"></div>
-            <span className="text-[9px] lg:text-[10px] font-bold text-[#94a3b8] leading-none mt-0.5">{formatNum(lim1)}%</span>
+            <div className="w-0 h-0 border-l-[3px] border-l-transparent border-r-[3px] border-r-transparent border-b-[5px] border-b-[#64748b]"></div>
+            <span className="text-[11px] lg:text-[12px] font-bold text-[#64748b] leading-none mt-0.5">{formatNum(lim1)}%</span>
           </div>
           <div className="absolute -translate-x-1/2 flex flex-col items-center" style={{ left: `${pctZona1 + pctZona2}%`, top: '-2px' }}>
-            <div className="w-0 h-0 border-l-[3px] border-l-transparent border-r-[3px] border-r-transparent border-b-[4px] border-b-[#94a3b8]"></div>
-            <span className="text-[9px] lg:text-[10px] font-bold text-[#94a3b8] leading-none mt-0.5">{formatNum(lim2)}%</span>
+            <div className="w-0 h-0 border-l-[3px] border-l-transparent border-r-[3px] border-r-transparent border-b-[5px] border-b-[#64748b]"></div>
+            <span className="text-[11px] lg:text-[12px] font-bold text-[#64748b] leading-none mt-0.5">{formatNum(lim2)}%</span>
           </div>
         </div>
       </div>
@@ -193,29 +201,65 @@ export default function DashboardLiveView({ onClose, onAbrirMenu }) {
     const n = Number(String(valor ?? '').replace(',', '.'));
     return Number.isFinite(n) ? n : null;
   };
+  // Ajustes es la fuente maestra del Dashboard en vivo. Recargar periodicamente:
+  // de otro modo el snapshot de inicio deja congelados los rangos de tolerancia.
   useEffect(() => {
+    let vigente = true;
+    let cargando = false;
     const cargarParametros = async () => {
+      if (cargando) return;
+      cargando = true;
       try {
-        const res = await fetch(`${API_URL}/api/parametros`);
-        if (!res.ok) throw new Error('No fue posible cargar los parámetros');
+        const res = await fetch(`${API_URL}/api/parametros`, { cache: 'no-store' });
+        if (!res.ok) throw new Error('No fue posible consultar los parametros de calificacion');
         const data = await res.json();
-        parametrosRef.current = {
-          calidad: Array.isArray(data.calidad) ? data.calidad : [],
-          condicion: Array.isArray(data.condicion) ? data.condicion : []
+        if (!catalogoCalificacionValido(data)) {
+          throw new Error('El catalogo actualizado no tiene las sumatorias requeridas');
+        }
+        if (!vigente) return;
+        const actuales = {
+          calidad: data.calidad,
+          condicion: data.condicion
         };
+        if (JSON.stringify(parametrosRef.current) !== JSON.stringify(actuales)) {
+          parametrosRef.current = actuales;
+          // La siguiente consulta a /api/live recalcula totales, barras y nota.
+        }
         setErrorParametros(false);
       } catch (err) {
-        console.error('Error cargando parámetros:', err);
+        if (!vigente) return;
+        console.warn('No se pudieron actualizar los parametros del Dashboard:', err);
         setErrorParametros(true);
+        // Conservar el ultimo catalogo valido; si nunca cargo, usar snapshot.
+      } finally {
+        cargando = false;
       }
     };
+    const alVolver = () => {
+      if (document.visibilityState === 'visible') cargarParametros();
+    };
     cargarParametros();
+    const intervalo = setInterval(() => {
+      if (document.visibilityState !== 'hidden') cargarParametros();
+    }, 3000);
+    document.addEventListener('visibilitychange', alVolver);
+    window.addEventListener('focus', alVolver);
+    return () => {
+      vigente = false;
+      clearInterval(intervalo);
+      document.removeEventListener('visibilitychange', alVolver);
+      window.removeEventListener('focus', alVolver);
+    };
   }, [API_URL]);
   const procesarDatosVivos = procesoDB => {
     if (!procesoDB?.numProceso) return emptyData;
     const cajas = Array.isArray(procesoDB.cajas) ? procesoDB.cajas : [];
     const snapshot = procesoDB.parametrosSnapshot;
-    const parametros = snapshot?.calidad?.length && snapshot?.condicion?.length
+    // Aplicar de inmediato los rangos vigentes de Ajustes, incluso a un proceso
+    // que ya estaba iniciado. El snapshot solo es fallback ante una caida.
+    const parametros = catalogoCalificacionValido(parametrosRef.current)
+      ? parametrosRef.current
+      : catalogoCalificacionValido(snapshot)
       ? snapshot
       : parametrosRef.current;
     const calidadConfig = Array.isArray(parametros.calidad) ? parametros.calidad : [];
@@ -322,6 +366,7 @@ export default function DashboardLiveView({ onClose, onAbrirMenu }) {
   };
   useEffect(() => {
     let isMounted = true;
+    let consultandoProceso = false;
     const enterFullscreen = async () => {
       try {
         if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
@@ -331,6 +376,8 @@ export default function DashboardLiveView({ onClose, onAbrirMenu }) {
     };
     const handleFullscreenChange = () => setIsFullScreen(!!document.fullscreenElement);
     const consultarProceso = async () => {
+      if (!isMounted || consultandoProceso) return;
+      consultandoProceso = true;
       try {
         const [resProceso, resLive] = await Promise.all([
           fetch(`${API_URL}/api/procesos/colaborativo/activo-detalle`, { cache: 'no-store' }),
@@ -371,6 +418,8 @@ export default function DashboardLiveView({ onClose, onAbrirMenu }) {
         if (!isMounted) return;
         console.warn('Error actualizando Dashboard Live:', err);
         setHayConexion(false);
+      } finally {
+        consultandoProceso = false;
       }
     };
     enterFullscreen();
@@ -468,9 +517,9 @@ export default function DashboardLiveView({ onClose, onAbrirMenu }) {
         }
       `}</style>
       <div className={`w-full min-h-full md:h-full flex flex-col py-3 sm:py-4 px-2 sm:px-4 lg:px-6 xl:px-8 pb-[calc(24px+env(safe-area-inset-bottom))] sm:pb-4 ${isObjetado ? 'gap-[8px] xl:gap-[11px]' : 'gap-[11px] xl:gap-[14px]'}`}>
-        {errorParametros && !datos.numProceso?.startsWith('...') && (
+        {errorParametros && !String(datos.numProceso ?? '').startsWith('...') && (
           <div className="bg-amber-50 border border-amber-200 text-amber-700 rounded-xl px-4 py-2 text-xs font-bold shrink-0">
-            No fue posible actualizar el catálogo de parámetros. Se utilizará el snapshot guardado del proceso si está disponible.
+            No se pudieron actualizar los parámetros. Se muestran los últimos límites válidos o el snapshot del proceso hasta recuperar la conexión.
           </div>
         )}
         {/* BANNER SUPERIOR */}

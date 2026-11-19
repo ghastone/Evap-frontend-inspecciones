@@ -646,6 +646,7 @@ async function guardarHoraTemperatura(client, payload = {}) {
   const usuarioIdRaw = Number(payload.usuarioId);
   const usuarioId = Number.isInteger(usuarioIdRaw) && usuarioIdRaw > 0 ? usuarioIdRaw : null;
   const mediciones = Array.isArray(payload.mediciones) ? payload.mediciones : [];
+  const reemplazarHoraCompleta = payload.modo === 'reemplazar';
   if (!fecha || !turno || !hora || !fechaHora) throw Object.assign(new Error('Fecha, turno y hora son obligatorios.'), { status: 400 });
   if (!mediciones.length) throw Object.assign(new Error('Debes enviar al menos una medición.'), { status: 400 });
   await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`temperatura:${fecha}:${turno}:${hora}`]);
@@ -684,12 +685,24 @@ async function guardarHoraTemperatura(client, payload = {}) {
     normalizadas.push({ punto, valor });
   }
   if (!normalizadas.length) throw Object.assign(new Error('La hora no contiene mediciones válidas para guardar.'), { status: 400 });
-  await client.query('DELETE FROM temperatura_detalle WHERE registro_hora_id=$1', [registroId]);
+  // PROTECCIÓN CONTRA PÉRDIDA DE REGISTROS: durante una ronda de 15+ minutos
+  // un teléfono puede enviar solo algunos puntos. Fusionar no toca los demás.
+  // La eliminación completa de los valores de una hora se reserva al editor
+  // explícito del historial mediante { modo: 'reemplazar' }.
+  if (reemplazarHoraCompleta) {
+    await client.query('DELETE FROM temperatura_detalle WHERE registro_hora_id=$1', [registroId]);
+  }
   for (const { punto, valor } of normalizadas) {
-    await client.query('INSERT INTO temperatura_detalle (registro_hora_id, punto_temperatura_id, valor) VALUES ($1,$2,$3)', [registroId, punto.id, valor]);
+    await client.query(`
+      INSERT INTO temperatura_detalle (registro_hora_id, punto_temperatura_id, valor)
+      VALUES ($1,$2,$3)
+      ON CONFLICT (registro_hora_id, punto_temperatura_id)
+      DO UPDATE SET valor=EXCLUDED.valor, updated_at=NOW()
+    `, [registroId, punto.id, valor]);
   }
   return { success: true, turnoId: turnoRes.rows[0].id, registroId,
-    fecha, turno, hora, fechaHora, asociacion, advertencias, medicionesGuardadas: normalizadas.length };
+    fecha, turno, hora, fechaHora, asociacion, advertencias,
+    medicionesGuardadas: normalizadas.length, modo: reemplazarHoraCompleta ? 'reemplazar' : 'fusionar' };
 }
 // Conectar a la DB y asegurar que existan las tablas necesarias
 pool.connect()
@@ -1048,12 +1061,87 @@ app.delete('/api/usuarios/:id', async (req, res) => {
   }
 });
 // ==========================================
-// GESTIÓN DE HUERTOS (COMPLETO)
+// GESTIÓN DE HUERTOS (CSG Y PRODUCTOR, v31)
 // ==========================================
+// En EVAP un productor puede tener más de un huerto; cada huerto se identifica
+// por su CSG. No confundir un conflicto UNIQUE de 'productor' con CSG repetido.
+function datosHuertoNormalizados(entrada = {}) {
+  const texto = valor => typeof valor === 'string' || typeof valor === 'number'
+    ? String(valor).trim() : '';
+  return {
+    productor: texto(entrada.productor),
+    huerto: texto(entrada.huerto),
+    csg: texto(entrada.csg),
+    exportadora: texto(entrada.exportadora)
+  };
+}
+function diagnosticarDuplicadoHuerto(error) {
+  // PostgreSQL: code=23505 y constraint/detail identifican la columna UNIQUE.
+  // Jamás mostrar 'CSG repetido' para TODAS las violaciones de unicidad.
+  // Leer columnas del DETAIL, no el valor de los datos; quitar prefijo
+  // 'huertos_' del nombre de índice para que NO se interprete como columna huerto.
+  const columnas = String(error.detail || '').match(/Key \(([^)]+)\)=/i)?.[1] || '';
+  const indice = String(error.constraint || '').replace(/^huertos?_?/i, '');
+  const fuente = `${columnas} ${indice} ${error.column || ''}`.toLowerCase();
+  // Con la estructura actual, huertos_pkey identifica un conflicto de id,
+  // NO un productor repetido ni un CSG ya existente.
+  if (error.constraint === 'huertos_pkey') return {
+    error: 'Conflicto al generar el identificador del huerto (huertos_pkey). Revisa el registro de error del servidor y la secuencia en la base de datos conectada a esta planta.',
+    codigo: 'HUERTO_ID_DUPLICADO', campo: 'id'
+  };
+  const csg = fuente.includes('csg');
+  const productor = fuente.includes('productor');
+  const huerto = fuente.includes('nombre_huerto') || /(?:^|[_ ,])huerto(?:$|[_ ,])/.test(fuente);
+  if (csg) return {
+    error: 'El CSG ya está registrado en otro huerto. Verifica el código antes de continuar.',
+    codigo: 'CSG_DUPLICADO', campo: 'csg'
+  };
+  if (productor && !huerto) return {
+    error: 'Este productor ya existe y una restricción de la base de datos impide registrarle otro huerto. No cambies su nombre: se debe revisar la restricción UNIQUE de productor en PostgreSQL.',
+    codigo: 'RESTRICCION_PRODUCTOR', campo: 'productor'
+  };
+  if (productor && huerto) return {
+    error: 'Ya existe una combinación de productor y huerto con esos datos. Comprueba si ya está registrada antes de crear otra.',
+    codigo: 'PRODUCTOR_HUERTO_DUPLICADO', campo: 'huerto'
+  };
+  if (huerto) return {
+    error: 'Ese nombre de huerto ya está registrado y la base de datos no permite repetirlo.',
+    codigo: 'NOMBRE_HUERTO_DUPLICADO', campo: 'huerto'
+  };
+  return {
+    error: 'La base de datos detectó un dato duplicado, pero no se pudo identificar si corresponde al CSG. Revisa los índices y restricciones UNIQUE de la tabla huertos.',
+    codigo: 'RESTRICCION_HUERTOS', campo: null
+  };
+}
+async function buscarHuertoPorCsg(csg, excluirId = null) {
+  const resultado = await pool.query(`
+    SELECT h.id, h.productor, h.nombre_huerto AS huerto, h.csg,
+           COALESCE(e.nombre, '') AS exportadora
+    FROM huertos h
+    LEFT JOIN exportadoras e ON e.id = h.exportadora_id
+    WHERE UPPER(BTRIM(h.csg::text)) = UPPER(BTRIM($1))
+      AND ($2::int IS NULL OR h.id <> $2::int)
+    ORDER BY h.id ASC LIMIT 1
+  `, [csg, excluirId]);
+  return resultado.rows[0] || null;
+}
+function respuestaCsgOcupado(csg, existente) {
+  return {
+    error: `El CSG "${csg}" ya pertenece al huerto "${existente.huerto}" del productor "${existente.productor}". Revisa ese registro; no debes cambiar artificialmente el nombre del productor.`,
+    codigo: 'CSG_DUPLICADO', campo: 'csg',
+    registroExistente: { id: existente.id, huerto: existente.huerto, productor: existente.productor, exportadora: existente.exportadora }
+  };
+}
 app.get('/api/huertos', async (req, res) => {
   try {
-    const result = await pool.query(`SELECT h.id, h.productor, h.nombre_huerto as huerto, h.csg, e.nombre as exportadora
-      FROM huertos h JOIN exportadoras e ON h.exportadora_id = e.id ORDER BY h.productor ASC;`);
+    // LEFT JOIN permite encontrar un CSG existente aunque tenga una asociación
+    // de exportadora incompleta en datos antiguos.
+    const result = await pool.query(`
+      SELECT h.id, h.productor, h.nombre_huerto AS huerto, h.csg,
+             COALESCE(e.nombre, '') AS exportadora
+      FROM huertos h LEFT JOIN exportadoras e ON e.id = h.exportadora_id
+      ORDER BY h.productor ASC;
+    `);
     res.json(result.rows);
   } catch (error) {
     console.error('Error en GET /api/huertos:', error);
@@ -1062,31 +1150,53 @@ app.get('/api/huertos', async (req, res) => {
 });
 app.post('/api/huertos', async (req, res) => {
   try {
-    const { productor, huerto, csg, exportadora } = req.body;
+    const { productor, huerto, csg, exportadora } = datosHuertoNormalizados(req.body);
+    if (!productor || !huerto || !csg || !exportadora) {
+      return res.status(400).json({ error: 'Productor, huerto, CSG y exportadora son obligatorios.' });
+    }
     const expRes = await pool.query('SELECT id FROM exportadoras WHERE nombre = $1', [exportadora]);
-    if (expRes.rows.length === 0) return res.status(400).json({ error: 'La exportadora seleccionada no existe en la base de datos' });
-    const result = await pool.query('INSERT INTO huertos (productor, nombre_huerto, csg, exportadora_id) VALUES ($1, $2, $3, $4) RETURNING *',
-      [productor, huerto, csg, expRes.rows[0].id]);
+    if (!expRes.rows.length) {
+      return res.status(400).json({ error: 'La exportadora seleccionada no existe en la base de datos.' });
+    }
+    const existente = await buscarHuertoPorCsg(csg);
+    if (existente) return res.status(409).json(respuestaCsgOcupado(csg, existente));
+
+    const result = await pool.query(
+      'INSERT INTO huertos (productor, nombre_huerto, csg, exportadora_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [productor, huerto, csg, expRes.rows[0].id]
+    );
     res.status(201).json({ success: true, data: result.rows[0] });
   } catch (error) {
-    console.error('Error al guardar huerto:', error);
-    if (error.code === '23505') return res.status(400).json({ error: 'El código CSG ya existe en otro huerto' });
-    res.status(500).json({ error: 'Error interno al guardar huerto' });
+    console.error('Error al guardar huerto:', { code: error.code, constraint: error.constraint, detail: error.detail, message: error.message });
+    if (error.code === '23505') return res.status(409).json(diagnosticarDuplicadoHuerto(error));
+    res.status(500).json({ error: 'Error interno al guardar huerto.' });
   }
 });
 app.put('/api/huertos/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { productor, huerto, csg, exportadora } = req.body;
+    if (!/^\d+$/.test(String(id)) || Number(id) < 1 || Number(id) > 2147483647) {
+      return res.status(400).json({ error: 'Identificador de huerto no válido.' });
+    }
+    const { productor, huerto, csg, exportadora } = datosHuertoNormalizados(req.body);
+    if (!productor || !huerto || !csg || !exportadora) {
+      return res.status(400).json({ error: 'Productor, huerto, CSG y exportadora son obligatorios.' });
+    }
     const expRes = await pool.query('SELECT id FROM exportadoras WHERE nombre = $1', [exportadora]);
-    if (expRes.rows.length === 0) return res.status(400).json({ error: 'La exportadora seleccionada no existe' });
-    const result = await pool.query('UPDATE huertos SET productor = $1, nombre_huerto = $2, csg = $3, exportadora_id = $4 WHERE id = $5 RETURNING *',
-      [productor, huerto, csg, expRes.rows[0].id, id]);
-    if (result.rowCount === 0) return res.status(404).json({ error: 'No se encontró el huerto para editar' });
+    if (!expRes.rows.length) return res.status(400).json({ error: 'La exportadora seleccionada no existe.' });
+    const existente = await buscarHuertoPorCsg(csg, Number(id));
+    if (existente) return res.status(409).json(respuestaCsgOcupado(csg, existente));
+
+    const result = await pool.query(
+      'UPDATE huertos SET productor = $1, nombre_huerto = $2, csg = $3, exportadora_id = $4 WHERE id = $5 RETURNING *',
+      [productor, huerto, csg, expRes.rows[0].id, id]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: 'No se encontró el huerto para editar.' });
     res.json({ success: true, data: result.rows[0] });
   } catch (error) {
-    console.error('Error al actualizar huerto:', error);
-    res.status(500).json({ error: 'Error interno al actualizar huerto' });
+    console.error('Error al actualizar huerto:', { code: error.code, constraint: error.constraint, detail: error.detail, message: error.message });
+    if (error.code === '23505') return res.status(409).json(diagnosticarDuplicadoHuerto(error));
+    res.status(500).json({ error: 'Error interno al actualizar huerto.' });
   }
 });
 app.delete('/api/huertos/:id', async (req, res) => {

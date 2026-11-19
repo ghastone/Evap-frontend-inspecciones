@@ -7,6 +7,14 @@ import FotografiasProceso from './FotografiasProceso';
 import { API_URL } from '../../config/api.js';
 const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
+// Validacion del catalogo maestro de Ajustes. El snapshot del proceso solo sirve
+// como respaldo temporal si el servidor de parametros no responde.
+const catalogoCalificacionValido = parametros =>
+  Array.isArray(parametros?.calidad) &&
+  Array.isArray(parametros?.condicion) &&
+  parametros.calidad.some(p => p.nombre === 'Sumatoria de calidad') &&
+  parametros.condicion.some(p => p.nombre === 'Sumatoria de condición');
+
 // El valor 0 °C es válido. Acepta coma/punto y hasta dos decimales.
 const leerTempPulpa = valor => {
   if (valor == null || String(valor).trim() === '') return null;
@@ -26,6 +34,96 @@ const nivelPorLimite = (pct, lim1, lim2) => {
   if (lim1 === null || lim2 === null) return 1;
   return pct > lim2 ? 3 : pct > lim1 ? 2 : 1;
 };
+// Misma consolidación que DashboardLiveView: cajas guardadas + cajaActual de
+// cada sesión /api/live, filtrando los defectos por el catálogo del proceso.
+// Función pura: el acumulado nunca modifica las cajas usadas para inspeccionar.
+const calcularResumenAcumuladoEquipo = (cajasEntrada, parametrosEntrada) => {
+  const cajas = Array.isArray(cajasEntrada) ? cajasEntrada : [];
+  const calidadConfig = Array.isArray(parametrosEntrada?.calidad) ? parametrosEntrada.calidad : [];
+  const condicionConfig = Array.isArray(parametrosEntrada?.condicion) ? parametrosEntrada.condicion : [];
+  const defectosCalidad = calidadConfig.filter(p => p.nombre !== SUM_CALIDAD);
+  const defectosCondicion = condicionConfig.filter(p => p.nombre !== SUM_CONDICION);
+  const nombresCalidad = new Set(defectosCalidad.map(p => p.nombre));
+  const nombresCondicion = new Set(defectosCondicion.map(p => p.nombre));
+  const mapaCalidad = new Map(calidadConfig.map(p => [p.nombre, p]));
+  const mapaCondicion = new Map(condicionConfig.map(p => [p.nombre, p]));
+  const obtenerLimitesCalidad = nombre => {
+    const p = mapaCalidad.get(nombre);
+    if (!p) return null;
+    const lim1 = numeroParametro(p.limAB), lim2 = numeroParametro(p.limBC);
+    return lim1 === null || lim2 === null ? null : { lim1, lim2 };
+  };
+  const obtenerLimitesCondicion = nombre => {
+    const p = mapaCondicion.get(nombre);
+    if (!p) return null;
+    const lim1 = numeroParametro(p.lim12), lim2 = numeroParametro(p.lim23);
+    return lim1 === null || lim2 === null ? null : { lim1, lim2 };
+  };
+
+  let totalFrutos = 0, totalCal = 0, totalCond = 0;
+  const lightBrix = [], darkBrix = [];
+  const agregadoCal = {}, agregadoCond = {};
+  cajas.forEach(c => {
+    totalFrutos += parseInt(c.frutos, 10) || 0;
+    const brix = parseFloat(c.brix);
+    if (Number.isFinite(brix) && brix > 0) {
+      if (c.color === 'Light') lightBrix.push(brix);
+      if (c.color === 'Dark') darkBrix.push(brix);
+    }
+    Object.entries(c.defCalidad || {}).forEach(([def, val]) => {
+      if (!nombresCalidad.has(def)) return;
+      const v = parseInt(val, 10) || 0;
+      totalCal += v;
+      if (v > 0) agregadoCal[def] = (agregadoCal[def] || 0) + v;
+    });
+    Object.entries(c.defCondicion || {}).forEach(([def, val]) => {
+      if (!nombresCondicion.has(def)) return;
+      const v = parseInt(val, 10) || 0;
+      totalCond += v;
+      if (v > 0) agregadoCond[def] = (agregadoCond[def] || 0) + v;
+    });
+  });
+  const pCal = totalFrutos ? (totalCal / totalFrutos) * 100 : 0;
+  const pCond = totalFrutos ? (totalCond / totalFrutos) * 100 : 0;
+  const pExp = totalFrutos ? Math.max(0, 100 - pCal - pCond) : 100;
+  const sumCal = obtenerLimitesCalidad(SUM_CALIDAD);
+  const sumCond = obtenerLimitesCondicion(SUM_CONDICION);
+  const parametrosValidos = Boolean(sumCal && sumCond);
+  let peorNotaCalidad = 1, peorNotaCondicion = 1;
+  const evaluar = (pct, limites) => {
+    if (!limites) return 1;
+    if (pct > limites.lim2) return 3;
+    if (pct > limites.lim1) return 2;
+    return 1;
+  };
+  if (parametrosValidos && totalFrutos > 0) {
+    peorNotaCalidad = Math.max(peorNotaCalidad, evaluar(pCal, sumCal));
+    peorNotaCondicion = Math.max(peorNotaCondicion, evaluar(pCond, sumCond));
+    defectosCalidad.forEach(p => {
+      const pct = ((agregadoCal[p.nombre] || 0) / totalFrutos) * 100;
+      peorNotaCalidad = Math.max(peorNotaCalidad, evaluar(pct, obtenerLimitesCalidad(p.nombre)));
+    });
+    defectosCondicion.forEach(p => {
+      const pct = ((agregadoCond[p.nombre] || 0) / totalFrutos) * 100;
+      peorNotaCondicion = Math.max(peorNotaCondicion, evaluar(pct, obtenerLimitesCondicion(p.nombre)));
+    });
+  }
+  const letra = peorNotaCalidad === 3 ? 'C' : peorNotaCalidad === 2 ? 'B' : 'A';
+  const numeroNota = String(peorNotaCondicion);
+  const calificacion = parametrosValidos && totalFrutos > 0 ? `${letra}${numeroNota}` : '-';
+  const estado = parametrosValidos && totalFrutos > 0
+    ? (letra === 'C' || numeroNota === '3' ? 'Objetado' : 'Aprobado')
+    : 'Evaluando';
+  const promedioBrix = arr => arr.length
+    ? (arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(1).replace('.', ',')
+    : '0,0';
+  return {
+    totalFrutos, totalCal, totalCond, pCal, pCond, pExp, calificacion, estado,
+    cajasEvaluadas: cajas.length, agregadoCal, agregadoCond,
+    promLight: promedioBrix(lightBrix), promDark: promedioBrix(darkBrix),
+  };
+};
+
 // Ficha compacta para el resumen móvil; no altera los cálculos existentes.
 const MetricaAcumuladaMovil = ({ etiqueta, children, claseValor = '' }) => (
   <div className="flex min-h-[60px] min-w-0 flex-col items-center justify-center rounded-xl border border-[#F1F5F9] bg-[#F8FAFC] px-1.5 py-2 text-center">
@@ -95,6 +193,10 @@ export default function InspeccionModule({
   const [usuariosProceso, setUsuariosProceso] = useState(() => [{ username: usuarioActual?.username || datosProceso?.username || 'Usuario' }]);
   const [mostrarUsuariosProceso, setMostrarUsuariosProceso] = useState(false);
   const cajasGuardadasRef = useRef(cajas.length);
+  const [snapshotAcumuladoEquipo, setSnapshotAcumuladoEquipo] = useState(null);
+  // Catalogo vivo exclusivo de la tarjeta Acumulado: no modifica una caja a medio llenar.
+  const [parametrosAcumuladoVivo, setParametrosAcumuladoVivo] = useState(null);
+  const firmaAcumuladoEquipoRef = useRef('');
   const [fotosProceso, setFotosProceso] = useState({ light: false, dark: false });
   const [fotoLightLocal, setFotoLightLocal] = useState(null);
   const [fotoDarkLocal, setFotoDarkLocal] = useState(null);
@@ -222,6 +324,71 @@ export default function InspeccionModule({
     document.addEventListener('visibilitychange', handleVisibility);
     return () => { activo = false; clearInterval(timer); document.removeEventListener('visibilitychange', handleVisibility); };
   }, [isColaborativo, procesoIdBD, API_URL]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Acumulado colaborativo: exactamente las mismas fuentes que DashboardLiveView.
+  // NO se actualiza `cajas`: su estado queda reservado para edición/guardado local.
+  useEffect(() => {
+    if (!isColaborativo || !procesoIdBD) return;
+    let vigente = true;
+    let consultando = false;
+    const consultarAcumuladoEquipo = async () => {
+      if (consultando || document.visibilityState === 'hidden' || finalizandoLocalRef.current) return;
+      consultando = true;
+      try {
+        const [resProceso, resLive] = await Promise.all([
+          fetch(`${API_URL}/api/procesos/colaborativo/activo-detalle`, { cache: 'no-store' }),
+          fetch(`${API_URL}/api/live`, { cache: 'no-store' })
+        ]);
+        if (!resProceso.ok) throw new Error('No se pudo consultar el proceso activo');
+        const [procesoActivo, live] = await Promise.all([
+          resProceso.json(),
+          resLive.ok ? resLive.json() : Promise.resolve({ status: 'waiting', sessions: [] })
+        ]);
+        if (!vigente || !procesoActivo?.numProceso || procesoActivo.status === 'waiting') return;
+        // Evitar que una respuesta tardía muestre un proceso de otra inspección.
+        if (Number(procesoActivo.id) !== Number(procesoIdBD) ||
+            Number(procesoActivo.numProceso) !== Number(numProceso)) return;
+        const cajasGuardadas = Array.isArray(procesoActivo.cajas) ? procesoActivo.cajas : [];
+        const sesiones = Array.isArray(live?.sessions)
+          ? live.sessions : (live?.numProceso ? [live] : []);
+        const sesionesProceso = sesiones.filter(s =>
+          Number(s.numProceso) === Number(procesoActivo.numProceso)
+        );
+        // Igual que el Dashboard: sumar TODAS las cajas en revisión publicadas.
+        // No sumar `sesion.cajas`, porque esas cajas ya están en PostgreSQL.
+        const cajasVivas = [...cajasGuardadas];
+        sesionesProceso.forEach(sesion => {
+          if (!sesion.cajaActual) return;
+          cajasVivas.push({ ...sesion.cajaActual, _liveClientId: sesion.clientId, _enVivo: true });
+        });
+        const siguiente = {
+          procesoId: Number(procesoActivo.id),
+          cajasGuardadas,
+          cajas: cajasVivas,
+          parametrosSnapshot: procesoActivo.parametrosSnapshot,
+        };
+        const firma = JSON.stringify(siguiente);
+        if (firma !== firmaAcumuladoEquipoRef.current && vigente) {
+          firmaAcumuladoEquipoRef.current = firma;
+          setSnapshotAcumuladoEquipo(siguiente);
+        }
+      } catch (error) {
+        // Se conserva el último acumulado conocido ante una caída transitoria.
+        console.warn('No se pudo actualizar el acumulado de inspección:', error);
+      } finally {
+        consultando = false;
+      }
+    };
+    consultarAcumuladoEquipo();
+    const temporizador = setInterval(consultarAcumuladoEquipo, 500);
+    const alVolver = () => { if (document.visibilityState === 'visible') consultarAcumuladoEquipo(); };
+    document.addEventListener('visibilitychange', alVolver);
+    return () => {
+      vigente = false;
+      clearInterval(temporizador);
+      document.removeEventListener('visibilitychange', alVolver);
+    };
+  }, [isColaborativo, procesoIdBD, numProceso, API_URL]);
+
   useEffect(() => {
     const cargarParametros = async () => {
       setErrorParametros(false);
@@ -253,6 +420,53 @@ export default function InspeccionModule({
     };
     cargarParametros();
   }, [API_URL]);
+  // El formulario conserva sus campos durante la inspeccion; solo la tarjeta
+  // Acumulado se actualiza con Ajustes cada 3 segundos, igual que el Dashboard.
+  useEffect(() => {
+    let vigente = true;
+    let consultando = false;
+    let ultimaFirma = '';
+    const consultarCatalogoVivo = async () => {
+      if (consultando) return;
+      consultando = true;
+      try {
+        const res = await fetch(`${API_URL}/api/parametros`, { cache: 'no-store' });
+        if (!res.ok) throw new Error('No se pudieron consultar parametros del acumulado');
+        const data = await res.json();
+        if (!catalogoCalificacionValido(data)) {
+          throw new Error('Faltan las sumatorias del catalogo de calificacion');
+        }
+        if (!vigente) return;
+        const nuevo = { calidad: data.calidad, condicion: data.condicion };
+        const firma = JSON.stringify(nuevo);
+        if (firma !== ultimaFirma) {
+          ultimaFirma = firma;
+          setParametrosAcumuladoVivo(nuevo);
+        }
+      } catch (error) {
+        if (vigente) console.warn('No se pudo actualizar el acumulado con Ajustes:', error);
+        // Conservar el ultimo catalogo valido o recurrir al snapshot.
+      } finally {
+        consultando = false;
+      }
+    };
+    const alVolver = () => {
+      if (document.visibilityState === 'visible') consultarCatalogoVivo();
+    };
+    consultarCatalogoVivo();
+    const temporizador = setInterval(() => {
+      if (document.visibilityState !== 'hidden') consultarCatalogoVivo();
+    }, 3000);
+    document.addEventListener('visibilitychange', alVolver);
+    window.addEventListener('focus', alVolver);
+    return () => {
+      vigente = false;
+      clearInterval(temporizador);
+      document.removeEventListener('visibilitychange', alVolver);
+      window.removeEventListener('focus', alVolver);
+    };
+  }, [API_URL]);
+
   // Envío en vivo: cada tablet publica su caja actual mientras se edita, sin necesidad de guardarla.
   useEffect(() => {
     const payload = {
@@ -297,10 +511,12 @@ export default function InspeccionModule({
     }));
   };
   const calcularPctGlobalDefecto = (tipoStr, def) => {
-    let tFrutos = parseInt(cajaActual.frutos) || 0;
-    let tDefecto = parseInt(cajaActual[tipoStr]?.[def]) || 0;
-    cajas.forEach(c => { tFrutos += parseInt(c.frutos) || 0; tDefecto += parseInt(c[tipoStr]?.[def]) || 0; });
-    return tFrutos === 0 ? '0.0' : ((tDefecto / tFrutos) * 100).toFixed(1);
+    const total = tipoStr === 'defCalidad'
+      ? (indicadoresAcumulado.agregadoCal[def] || 0)
+      : (indicadoresAcumulado.agregadoCond[def] || 0);
+    return indicadoresAcumulado.totalFrutos
+      ? ((total / indicadoresAcumulado.totalFrutos) * 100).toFixed(1)
+      : '0.0';
   };
   const totalesCaja = () => {
     const tCal = sumarDefectos(cajaActual.defCalidad, nombresCalidad);
@@ -517,84 +733,63 @@ export default function InspeccionModule({
     finally { setAbandonando(false); }
   };
   const fotosCompletas = isColaborativo ? fotosProceso.light && fotosProceso.dark : Boolean(fotoLightLocal && fotoDarkLocal);
-  let acumuladoFrutos = parseInt(cajaActual.frutos) || 0;
-  let acumuladoCal = sumarDefectos(cajaActual.defCalidad, nombresCalidad);
-  let acumuladoCond = sumarDefectos(cajaActual.defCondicion, nombresCondicion);
-  let sumBrixLight = 0, countBrixLight = 0, sumBrixDark = 0, countBrixDark = 0;
-  let defCalidadMap = Object.fromEntries(
-    nombresCalidad.map(nombre => [nombre, parseInt(cajaActual.defCalidad?.[nombre]) || 0])
-  );
-  let defCondicionMap = Object.fromEntries(
-    nombresCondicion.map(nombre => [nombre, parseInt(cajaActual.defCondicion?.[nombre]) || 0])
-  );
-  if (cajaActual.brix && parseFloat(cajaActual.brix) > 0) {
-    if (cajaActual.color === 'Light') { sumBrixLight += parseFloat(cajaActual.brix); countBrixLight++; }
-    if (cajaActual.color === 'Dark') { sumBrixDark += parseFloat(cajaActual.brix); countBrixDark++; }
-  }
-  cajas.forEach(c => {
-    acumuladoFrutos += parseInt(c.frutos) || 0;
-    acumuladoCal += sumarDefectos(c.defCalidad, nombresCalidad);
-    acumuladoCond += sumarDefectos(c.defCondicion, nombresCondicion);
-    if (c.brix && parseFloat(c.brix) > 0) {
-      if (c.color === 'Light') { sumBrixLight += parseFloat(c.brix); countBrixLight++; }
-      if (c.color === 'Dark') { sumBrixDark += parseFloat(c.brix); countBrixDark++; }
-    }
-    nombresCalidad.forEach(nombre => {
-      defCalidadMap[nombre] += parseInt(c.defCalidad?.[nombre]) || 0;
-    });
-    nombresCondicion.forEach(nombre => {
-      defCondicionMap[nombre] += parseInt(c.defCondicion?.[nombre]) || 0;
-    });
-  });
-  const pCalGlobal = acumuladoFrutos ? (acumuladoCal / acumuladoFrutos) * 100 : 0;
-  const pCondGlobal = acumuladoFrutos ? (acumuladoCond / acumuladoFrutos) * 100 : 0;
-  const pExpGlobal = acumuladoFrutos ? Math.max(0, 100 - pCalGlobal - pCondGlobal) : 100;
-  let nivelCalidad = 1;
-  let nivelCondicion = 1;
-  if (acumuladoFrutos > 0 && parametrosListos) {
-    const sumCal = paramsCalidad.find(p => p.nombre === SUM_CALIDAD);
-    if (sumCal) {
-      nivelCalidad = Math.max(
-        nivelCalidad,
-        nivelPorLimite(pCalGlobal, numeroParametro(sumCal.limAB), numeroParametro(sumCal.limBC))
-      );
-    }
-    defectosCalidad.forEach(param => {
-      const pct = ((defCalidadMap[param.nombre] || 0) / acumuladoFrutos) * 100;
-      nivelCalidad = Math.max(
-        nivelCalidad,
-        nivelPorLimite(pct, numeroParametro(param.limAB), numeroParametro(param.limBC))
-      );
-    });
-    const sumCond = paramsCondicion.find(p => p.nombre === SUM_CONDICION);
-    if (sumCond) {
-      nivelCondicion = Math.max(
-        nivelCondicion,
-        nivelPorLimite(pCondGlobal, numeroParametro(sumCond.lim12), numeroParametro(sumCond.lim23))
-      );
-    }
-    defectosCondicion.forEach(param => {
-      const pct = ((defCondicionMap[param.nombre] || 0) / acumuladoFrutos) * 100;
-      nivelCondicion = Math.max(
-        nivelCondicion,
-        nivelPorLimite(pct, numeroParametro(param.lim12), numeroParametro(param.lim23))
-      );
-    });
-  }
-  const letCal = nivelCalidad === 3 ? 'C' : nivelCalidad === 2 ? 'B' : 'A';
-  const numCond = String(nivelCondicion);
-  const notaGlobal = acumuladoFrutos > 0 && parametrosListos ? `${letCal}${numCond}` : '-';
-  const esCritico = parametrosListos && (letCal === 'C' || numCond === '3');
-  const esAlerta = parametrosListos && !esCritico && (letCal === 'B' || numCond === '2');
-  const estadoGlobal = acumuladoFrutos && parametrosListos ? (esCritico ? 'Objetado' : 'Aprobado') : '-';
+  // Conservar el formulario actual y la lista editable de cajas sin interferencias.
+  // En colaborativo se muestra la misma consolidación remota del Dashboard.
+  // En modo local se mantiene el acumulado local y se excluye una caja vacía.
+  const acumuladoRemotoValido = isColaborativo &&
+    Number(snapshotAcumuladoEquipo?.procesoId) === Number(procesoIdBD) &&
+    Array.isArray(snapshotAcumuladoEquipo?.cajas);
+  const cajasParaAcumulado = acumuladoRemotoValido
+    ? snapshotAcumuladoEquipo.cajas
+    : [...cajas, ...(cajaActualTieneDatos ? [cajaActual] : [])];
+  // El acumulado usa las tolerancias vigentes, tal como DashboardLiveView.
+  // Si falla /api/parametros, conservar el ultimo catalogo valido o el snapshot.
+  const snapshotParametros = acumuladoRemotoValido ? snapshotAcumuladoEquipo.parametrosSnapshot : null;
+  const parametrosFormulario = { calidad: paramsCalidad, condicion: paramsCondicion };
+  const parametrosParaAcumulado = catalogoCalificacionValido(parametrosAcumuladoVivo)
+    ? parametrosAcumuladoVivo
+    : catalogoCalificacionValido(parametrosFormulario)
+    ? parametrosFormulario
+    : snapshotParametros;
+  // Al finalizar, no reinterpretar silenciosamente el snapshot historico del
+  // proceso: la nota persistida mantiene la version con la que se creo.
+  const parametrosParaFinalizar = catalogoCalificacionValido(snapshotParametros)
+    ? snapshotParametros
+    : parametrosParaAcumulado;
+  const indicadoresAcumulado = calcularResumenAcumuladoEquipo(cajasParaAcumulado, parametrosParaAcumulado);
+  const acumuladoFrutos = indicadoresAcumulado.totalFrutos;
+  const pCalGlobal = indicadoresAcumulado.pCal;
+  const pCondGlobal = indicadoresAcumulado.pCond;
+  const pExpGlobal = indicadoresAcumulado.pExp;
+  const notaGlobal = indicadoresAcumulado.calificacion;
+  const estadoGlobal = indicadoresAcumulado.estado;
+  const esCritico = estadoGlobal === 'Objetado';
+  const esAlerta = !esCritico && (notaGlobal.includes('B') || notaGlobal.includes('2'));
   const colorNota = esCritico
     ? 'bg-[#fef2f2] text-[#ef4444] border-[#fecaca]'
     : esAlerta
     ? 'bg-[#fffbeb] text-[#f59e0b] border-[#fde68a]'
     : 'bg-[#ecfdf5] text-[#059669] border-[#a7f3d0]';
-  const promLight = countBrixLight ? (sumBrixLight / countBrixLight).toFixed(1).replace('.', ',') : '0,0';
-  const promDark = countBrixDark ? (sumBrixDark / countBrixDark).toFixed(1).replace('.', ',') : '0,0';
-  const totalCajasBanner = cajas.length;
+  const promLight = indicadoresAcumulado.promLight;
+  const promDark = indicadoresAcumulado.promDark;
+  const totalCajasBanner = indicadoresAcumulado.cajasEvaluadas;
+  // Finalizar solo puede persistir cajas guardadas y la propia caja terminada:
+  // nunca guardar una nota basada en cajas pendientes de otros inspectores.
+  // Al guardar una caja puede existir un ciclo de 500 ms antes de que aparezca
+  // en `activo-detalle`: añadir las guardadas localmente que aún no figuren allí.
+  const idsPersistidosRemotos = new Set((acumuladoRemotoValido
+    ? snapshotAcumuladoEquipo.cajasGuardadas : []).map(c => String(c.id)));
+  const cajasPersistidasParaFinalizar = acumuladoRemotoValido
+    ? [...snapshotAcumuladoEquipo.cajasGuardadas,
+       ...cajas.filter(c => c.id != null && !idsPersistidosRemotos.has(String(c.id)))]
+    : cajas;
+  const cajasParaFinalizar = [
+    ...cajasPersistidasParaFinalizar,
+    ...(headerCompleto ? [cajaActual] : []),
+  ];
+  const notaFinalizacion = calcularResumenAcumuladoEquipo(
+    cajasParaFinalizar, parametrosParaFinalizar
+  ).calificacion;
   const totalDefCalidadActual = sumarDefectos(cajaActual.defCalidad, nombresCalidad);
   const totalDefCondicionActual = sumarDefectos(cajaActual.defCondicion, nombresCondicion);
   const abrirModalFinalizar = async () => {
@@ -637,7 +832,7 @@ export default function InspeccionModule({
     const usuarioCajaNombre=usuarioActual?.username||datosProceso?.username||'Usuario';
     const cajaActualConUsuario={...cajaActual,usuarioId:usuarioCajaId,usuario:usuarioCajaNombre};
     let cajasFinales=headerCompleto?[...cajas,cajaActualConUsuario]:[...cajas];
-    if (cajasFinales.length === 0) return alert("No has evaluado ninguna caja.");
+    if (cajasFinales.length === 0 && (!isColaborativo || cajasParaFinalizar.length === 0)) return alert("No hay cajas evaluadas para finalizar el proceso.");
     const horaFinCalculada = new Date().toISOString();
     const fechaExactaChile = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -675,7 +870,7 @@ export default function InspeccionModule({
         const finalizar = async forzar => {
           const res = await fetch(`${API_URL}/api/procesos/colaborativo/finalizar`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ procesoId: procesoIdBD, estadoGlobal: notaGlobal, horaFin: horaFinCalculada, clientId: liveClientIdRef.current, forzar })
+            body: JSON.stringify({ procesoId: procesoIdBD, estadoGlobal: notaFinalizacion, horaFin: horaFinCalculada, clientId: liveClientIdRef.current, forzar })
           });
           return { res, data: await res.json().catch(() => ({})) };
         };
@@ -701,7 +896,7 @@ export default function InspeccionModule({
       } else {
         const payload = {
           numProceso, exportadora: exportadoraSel, csg: csgSel, variedad: variedadSel,
-          estado: notaGlobal, cajas: cajasFinales, productor: productorNombre, huerto: huertoNombre,
+          estado: notaFinalizacion, cajas: cajasFinales, productor: productorNombre, huerto: huertoNombre,
           horaInicio, horaFin: horaFinCalculada, fecha: fechaExactaChile, fotoLight: fotoLightLocal, fotoDark: fotoDarkLocal, usuarioId: usuarioActual?.id || datosProceso?.usuarioId || null, username: usuarioActual?.username || datosProceso?.username || 'Usuario'
         };
         const response = await fetch(`${API_URL}/api/inspecciones`, {

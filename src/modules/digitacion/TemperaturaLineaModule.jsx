@@ -54,6 +54,15 @@ const HISTORIAL_COLUMNAS = [
 const COLUMNAS_VISIBLES_BASE = 24;
 const CLAVE_ACTIVOS = 'evap_temperatura_registros_activos_v2';
 const CLAVE_BORRADOR = 'evap_temperatura_borrador_v2';
+// Solo se considera recuperable si realmente se introdujo una hora o temperatura.
+const esBorradorRecuperable = borrador => Boolean(
+  borrador && typeof borrador === 'object' && borrador.fecha &&
+  ['Dia', 'Noche'].includes(borrador.turno) &&
+  Array.isArray(borrador.columnas) && borrador.columnas.some(columna => (
+    String(columna?.hora || '').trim() ||
+    Object.values(borrador.mediciones?.[columna?.id] || {}).some(valor => String(valor ?? '').trim())
+  ))
+);
 const claveFechaTurno = (fecha, turno) => `${fecha}|${turno}`;
 const leerStorageSeguro = (clave, fallback = null) => {
   try {
@@ -303,6 +312,7 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
   const [ultimaActualizacionHistorial, setUltimaActualizacionHistorial] = useState(null);
   const [registroGuardado, setRegistroGuardado] = useState(false);
   const [autosaveStamp, setAutosaveStamp] = useState(Date.now());
+  const [errorRespaldoLocal, setErrorRespaldoLocal] = useState(false);
   const [resumenHistorial, setResumenHistorial] = useState([]);
   const [cargandoResumen, setCargandoResumen] = useState(false);
   const [errorResumen, setErrorResumen] = useState('');
@@ -342,6 +352,42 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
   // Evita reenviar al backend columnas ya guardadas sin cambios en la misma sesión.
   const firmasGuardadasRef = useRef({});
   const claveActivosAnteriorRef = useRef(claveActivosLocal);
+
+  // Los navegadores móviles pueden suspender JavaScript sin ejecutar un useEffect.
+  // Mantener el estado más reciente y escribir el respaldo EN el evento de digitación.
+  const borradorInstantaneoRef = useRef(null);
+  borradorInstantaneoRef.current = { fecha, turno, columnas, mediciones, vista, columnaActivaId };
+  const persistirBorradorInstantaneo = (cambios = null) => {
+    const actual = cambios ? { ...borradorInstantaneoRef.current, ...cambios } : borradorInstantaneoRef.current;
+    borradorInstantaneoRef.current = actual;
+    if (actual?.vista !== 'nuevo') return true;
+    try {
+      localStorage.setItem(claveBorradorLocal, JSON.stringify({
+        fecha: actual.fecha, turno: actual.turno, columnas: actual.columnas,
+        mediciones: actual.mediciones, firmasGuardadas: { ...firmasGuardadasRef.current },
+        columnaActivaId: actual.columnaActivaId, updatedAt: new Date().toISOString()
+      }));
+      return true;
+    } catch (error) {
+      console.warn('[EVAP temperaturas] No se pudo guardar el respaldo local:', error);
+      setErrorRespaldoLocal(true);
+      return false;
+    }
+  };
+
+  // Respaldo extra al bloquear el móvil, salir del navegador o cambiar de aplicación.
+  useEffect(() => {
+    const protegerBorrador = () => persistirBorradorInstantaneo();
+    const alOcultar = () => {
+      if (document.visibilityState === 'hidden') protegerBorrador();
+    };
+    document.addEventListener('visibilitychange', alOcultar);
+    window.addEventListener('pagehide', protegerBorrador);
+    return () => {
+      document.removeEventListener('visibilitychange', alOcultar);
+      window.removeEventListener('pagehide', protegerBorrador);
+    };
+  }, [claveBorradorLocal]);
 
   // Si la planta o el usuario cambian sin desmontar el componente, evita reutilizar otro registro local.
   useEffect(() => {
@@ -383,20 +429,17 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
       }
       if (draft?.mediciones && typeof draft.mediciones === 'object') setMediciones(draft.mediciones);
       if (draft?.firmasGuardadas && typeof draft.firmasGuardadas === 'object') firmasGuardadasRef.current = draft.firmasGuardadas;
+      if (draft?.columnaActivaId) setColumnaActivaId(draft.columnaActivaId);
     } catch {
       // ignore local draft errors
     }
-  }, []);
+  }, [claveBorradorLocal]);
 
+  // También respalda los cambios producidos por restauración, cambio de hora y columnas.
   useEffect(() => {
     if (vista !== 'nuevo') return;
-    try {
-      localStorage.setItem(claveBorradorLocal, JSON.stringify({ fecha, turno, columnas, mediciones, firmasGuardadas: firmasGuardadasRef.current }));
-      setAutosaveStamp(Date.now());
-    } catch {
-      // ignore local draft errors
-    }
-  }, [vista, fecha, turno, columnas, mediciones, claveBorradorLocal]);
+    if (persistirBorradorInstantaneo()) setAutosaveStamp(Date.now());
+  }, [vista, fecha, turno, columnas, mediciones, columnaActivaId, claveBorradorLocal]);
 
   const hayDatosColumna = columnaId => puntos.some(p => numero(mediciones[columnaId]?.[p.id]) !== null);
 
@@ -605,7 +648,9 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
 
   const actualizarHora = (columnaId, valor) => {
     const hora = formatearHoraManual(valor);
-    setColumnas(prev => prev.map(c => c.id === columnaId ? { ...c, hora } : c));
+    const nuevasColumnas = borradorInstantaneoRef.current.columnas.map(c => c.id === columnaId ? { ...c, hora } : c);
+    persistirBorradorInstantaneo({ columnas: nuevasColumnas });
+    setColumnas(nuevasColumnas);
     setConfirmacionGuardado(null);
     setRegistroGuardado(false);
     setMensaje('');
@@ -613,7 +658,13 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
 
   const actualizarValor = (columnaId, puntoId, valor) => {
     const limpio = valor.replace(/[^0-9,.-]/g, '');
-    setMediciones(prev => ({ ...prev, [columnaId]: { ...(prev[columnaId] || {}), [puntoId]: limpio } }));
+    const anteriores = borradorInstantaneoRef.current.mediciones;
+    const nuevasMediciones = {
+      ...anteriores, [columnaId]: { ...(anteriores[columnaId] || {}), [puntoId]: limpio }
+    };
+    // Se escribe localStorage antes de esperar un render de React.
+    persistirBorradorInstantaneo({ mediciones: nuevasMediciones });
+    setMediciones(nuevasMediciones);
     setConfirmacionGuardado(null);
     setRegistroGuardado(false);
     setMensaje('');
@@ -623,7 +674,9 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
     if (!puedeCrearOtraMedicion || guardando) return;
     setConfirmacionGuardado(null);
     const nueva = crearColumna('');
-    setColumnas(prev => [...prev, nueva]);
+    const nuevasColumnas = [...borradorInstantaneoRef.current.columnas, nueva];
+    persistirBorradorInstantaneo({ columnas: nuevasColumnas });
+    setColumnas(nuevasColumnas);
     setColumnaActivaId(nueva.id);
     setRegistroGuardado(false);
     setMensaje('');
@@ -686,12 +739,24 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
     setVista('menu');
   };
 
+  // En Safari/iOS el navegador puede recargar la pestaña tras varios minutos bloqueado.
+  // Antes de crear un registro, recuperar el borrador evita eliminar los 15 minutos de trabajo.
+  const recuperarBorradorPendiente = () => {
+    const borrador = leerStorageSeguro(claveBorradorLocal);
+    if (!esBorradorRecuperable(borrador)) return false;
+    const activo = registrosActivosRef.current[claveFechaTurno(borrador.fecha, borrador.turno)];
+    if (activo) return restaurarRegistro(activo, true);
+    return restaurarRegistro({ ...borrador, firmasGuardadas: {} }, false);
+  };
+
   const iniciarRegistro = () => {
     const existente = registrosActivosRef.current[claveFechaTurno(fecha, turno)];
     if (existente?.estado === 'en_curso' && Array.isArray(existente.columnas) && existente.columnas.length) {
       restaurarRegistro(existente);
       return;
     }
+    // Incluso si no hubo ninguna hora guardada todavía, no perder el borrador.
+    if (recuperarBorradorPendiente()) return;
     firmasGuardadasRef.current = {};
     setConfirmacionGuardado(null);
     setColumnas([crearColumna('')]);
@@ -716,6 +781,8 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
 
   const guardar = async (confirmarIncompletos = false) => {
     if (guardando) return;
+    // Punto de restauración previo a cualquier envío por red.
+    persistirBorradorInstantaneo();
     const columnasConDatos = columnas.filter(c => hayDatosColumna(c.id));
     if (!columnasConDatos.length) return setMensaje('Ingresa al menos una temperatura antes de guardar.');
     const sinHora = columnasConDatos.find(c => !c.hora);
@@ -757,25 +824,30 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
         const resp = await fetch(`${API_URL}/api/digitacion/temperaturas/guardar-hora`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fecha, turno, hora: columna.hora, usuarioId, mediciones: datos })
+          // Fusionar evita eliminar puntos ya confirmados si esta hora llega incompleta.
+          body: JSON.stringify({ fecha, turno, hora: columna.hora, usuarioId, mediciones: datos, modo: 'fusionar' })
         });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || `No fue posible guardar ${columna.hora}.`);
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.success !== true || (Number.isFinite(Number(data.medicionesGuardadas)) && Number(data.medicionesGuardadas) !== datos.length)) {
+          throw new Error(data.error || `No se pudo confirmar que todos los puntos de las ${columna.hora} llegaron al servidor.`);
+        }
         firmasGuardadasRef.current[columna.id] = firmaColumna(columna);
         persistirRegistroAbierto();
         enviadas += 1;
       }
       setRegistroGuardado(true);
       setMensaje(`Medición guardada con éxito. ${enviadas} medición${enviadas === 1 ? '' : 'es'} registrada${enviadas === 1 ? '' : 's'}. Presiona Nueva Medición para ingresar otra hora con todos sus campos vacíos.`);
-      try { localStorage.removeItem(claveBorradorLocal); } catch {}
+      // No destruir el borrador si aún queda una hora escrita sin confirmar.
+      const quedanCambiosSinConfirmar = columnas.some(c => {
+        const tieneAlgo = Boolean(c.hora) || puntos.some(p => String(mediciones[c.id]?.[p.id] ?? '').trim());
+        return tieneAlgo && firmasGuardadasRef.current[c.id] !== firmaColumna(c);
+      });
+      if (quedanCambiosSinConfirmar) persistirBorradorInstantaneo();
+      else { try { localStorage.removeItem(claveBorradorLocal); } catch {} }
     } catch (error) {
-      // Si la solicitud intermedia falló, se conserva el control de las horas ya guardadas.
-      if (enviadas) {
-        try {
-          localStorage.setItem(claveBorradorLocal, JSON.stringify({ fecha, turno, columnas, mediciones, firmasGuardadas: firmasGuardadasRef.current }));
-        } catch {}
-      }
-      setMensaje(`${error.message || 'No fue posible guardar el registro.'}${enviadas ? ` (${enviadas} medición(es) guardada(s) antes del error).` : ''}`);
+      // Si iOS suspende la solicitud o cae la red, conservamos TODAS las horas pendientes.
+      persistirBorradorInstantaneo();
+      setMensaje(`${error.message || 'No fue posible guardar el registro.'}${enviadas ? ` (${enviadas} medición(es) guardada(s) antes del error).` : ''} Los datos pendientes siguen respaldados en este dispositivo; revisa y vuelve a guardar.`);
     } finally {
       setGuardando(false);
     }
@@ -1094,7 +1166,7 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
         const resp = await fetch(`${API_URL}/api/digitacion/temperaturas/guardar-hora`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fecha: historialFecha, turno: row.turno, hora: row.hora, usuarioId, mediciones: datos })
+          body: JSON.stringify({ fecha: historialFecha, turno: row.turno, hora: row.hora, usuarioId, mediciones: datos, modo: 'reemplazar' })
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.error || `No fue posible actualizar la medición de las ${row.hora}.`);
@@ -1391,6 +1463,9 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
     </>
   );
 
+  const borradorPendiente = leerStorageSeguro(claveBorradorLocal);
+  const hayBorradorRecuperable = esBorradorRecuperable(borradorPendiente);
+
   if (vista === 'menu') return (
     <div className="w-full h-full bg-[#F8FAFC] overflow-y-auto" style={FUENTE_INTER}>
       <Encabezado titulo="Control Temperatura" subtitulo="Seleccione la acción que desea realizar" volver={false} />
@@ -1402,10 +1477,10 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
             <p className="text-[12px] md:text-[13px] text-slate-500 mt-1">Seleccione si desea crear un registro o consultar mediciones anteriores.</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <button onClick={() => registroAbiertoHoy ? restaurarRegistro(registroAbiertoHoy) : abrirConfiguracion()} className={`group text-left rounded-[22px] p-5 md:p-6 shadow-sm hover:shadow-md transition-all border ${registroAbiertoHoy ? 'bg-emerald-50 border-emerald-300 hover:border-emerald-400' : 'bg-white border-orange-200 hover:border-orange-300'}`}>
-              <div className="flex justify-between"><div className={`w-12 h-12 rounded-2xl flex items-center justify-center ${registroAbiertoHoy ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-50 text-[#E96008]'}`}>{registroAbiertoHoy ? <History className="w-6 h-6" /> : <FilePlus2 className="w-6 h-6" />}</div><ChevronRight className={`w-5 h-5 ${registroAbiertoHoy ? 'text-emerald-500' : 'text-slate-300 group-hover:text-[#E96008]'}`} /></div>
-              <h3 className="text-[17px] font-extrabold text-slate-900 mt-5">{registroAbiertoHoy ? 'Continuar con registro' : 'Nuevo registro'}</h3>
-              <p className="text-[12px] text-slate-500 mt-1.5">{registroAbiertoHoy ? `Retomar las mediciones del ${formatearFechaCorta(registroAbiertoHoy.fecha)}, turno ${registroAbiertoHoy.turno === 'Dia' ? 'Día' : 'Noche'}.` : 'Ingrese las temperaturas horarias correspondientes al día y turno.'}</p>
+            <button onClick={() => hayBorradorRecuperable ? recuperarBorradorPendiente() : registroAbiertoHoy ? restaurarRegistro(registroAbiertoHoy) : abrirConfiguracion()} className={`group text-left rounded-[22px] p-5 md:p-6 shadow-sm hover:shadow-md transition-all border ${hayBorradorRecuperable || registroAbiertoHoy ? 'bg-emerald-50 border-emerald-300 hover:border-emerald-400' : 'bg-white border-orange-200 hover:border-orange-300'}`}>
+              <div className="flex justify-between"><div className={`w-12 h-12 rounded-2xl flex items-center justify-center ${hayBorradorRecuperable || registroAbiertoHoy ? 'bg-emerald-100 text-emerald-700' : 'bg-orange-50 text-[#E96008]'}`}>{hayBorradorRecuperable || registroAbiertoHoy ? <History className="w-6 h-6" /> : <FilePlus2 className="w-6 h-6" />}</div><ChevronRight className={`w-5 h-5 ${hayBorradorRecuperable || registroAbiertoHoy ? 'text-emerald-500' : 'text-slate-300 group-hover:text-[#E96008]'}`} /></div>
+              <h3 className="text-[17px] font-extrabold text-slate-900 mt-5">{hayBorradorRecuperable ? 'Recuperar medición pendiente' : registroAbiertoHoy ? 'Continuar con registro' : 'Nuevo registro'}</h3>
+              <p className="text-[12px] text-slate-500 mt-1.5">{hayBorradorRecuperable ? `Recuperar datos no guardados del ${formatearFechaCorta(borradorPendiente.fecha)}, turno ${borradorPendiente.turno === 'Dia' ? 'Día' : 'Noche'}.` : registroAbiertoHoy ? `Retomar las mediciones del ${formatearFechaCorta(registroAbiertoHoy.fecha)}, turno ${registroAbiertoHoy.turno === 'Dia' ? 'Día' : 'Noche'}.` : 'Ingrese las temperaturas horarias correspondientes al día y turno.'}</p>
             </button>
             <button onClick={() => setVista('historial')} className="group text-left bg-white border border-slate-200 hover:border-slate-300 rounded-[22px] p-5 md:p-6 shadow-sm hover:shadow-md transition-all">
               <div className="flex justify-between"><div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-700 flex items-center justify-center"><History className="w-6 h-6" /></div><ChevronRight className="w-5 h-5 text-slate-300 group-hover:text-slate-600" /></div>
@@ -1568,15 +1643,10 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
               { id: 'graficos', nombre: 'Gráficos', icono: <BarChart3 className="h-4 w-4" /> },
               { id: 'alertas', nombre: 'Alertas', icono: <ShieldAlert className="h-4 w-4" /> }
             ].map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setHistorialTabMovil(tab.id)}
+              <button key={tab.id} type="button" onClick={() => setHistorialTabMovil(tab.id)}
                 aria-current={historialTabMovil === tab.id ? 'page' : undefined}
-                className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-[11px] font-semibold transition-all active:scale-95 ${historialTabMovil === tab.id ? 'bg-[#EFF6FF] text-[#2563EB] shadow-sm' : 'text-slate-500 hover:bg-slate-50'}`}
-              >
-                {tab.icono}
-                <span>{tab.nombre}</span>
+                className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-[11px] font-semibold transition-all active:scale-95 ${historialTabMovil === tab.id ? 'bg-[#EFF6FF] text-[#2563EB] shadow-sm' : 'text-slate-500 hover:bg-slate-50'}`}>
+                {tab.icono}<span>{tab.nombre}</span>
               </button>
             ))}
           </div>
@@ -2248,6 +2318,7 @@ export default function TemperaturaLineaModule({ onAbrirMenu, onRegistrarGuardSa
           </div>
         </section>
 
+        {errorRespaldoLocal && <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-[11px] font-semibold text-rose-700">El navegador no permite guardar el respaldo local. Guarda las mediciones en el servidor antes de bloquear el dispositivo.</div>}
         {mensaje && !mensaje.startsWith('Medición guardada con éxito') && <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 text-amber-700 px-4 py-3 text-[11px] font-semibold">{mensaje}</div>}
       </div>
 
