@@ -1,5 +1,6 @@
 // EVAP v47 - HISTÓRICO CON FILTRO POR HUERTO Y DISTRIBUCIÓN DE SÓLIDOS SOLUBLES
 import React, { useState, useEffect, useRef } from 'react';
+import { API_URL } from '../../config/api.js';
 import { ResponsiveContainer, LineChart, ComposedChart, BarChart, Bar, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ReferenceLine, ReferenceArea } from 'recharts';
 import { Menu, X, BarChart3, Calendar, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
 // Categoría comercial de proceso: NO es la calificación A1/A2/A3.
@@ -305,9 +306,6 @@ const getLocalYYYYMMDD = (fechaVal) => {
 };
 const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
-const API_URL = window.location.hostname.includes('goldanda.cl')
-  ? 'https://evap.maq.goldanda.cl'
-  : `http://${window.location.hostname || 'localhost'}:3001`;
 const numeroParametro = valor => {
   const n = Number(String(valor ?? '').replace(',', '.'));
   return Number.isFinite(n) ? n : null;
@@ -829,8 +827,8 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
     const cargarDatos = async () => {
       try {
         const [resInspecciones, resParametros] = await Promise.all([
-          fetch(`${API_URL}/api/inspecciones`),
-          fetch(`${API_URL}/api/parametros`)
+          fetch(`${API_URL}/api/inspecciones`, { cache: 'no-store', redirect: 'error' }),
+          fetch(`${API_URL}/api/parametros`, { cache: 'no-store', redirect: 'error' })
         ]);
         const data = await resInspecciones.json();
         const parametros = resParametros.ok ? await resParametros.json() : { calidad: [], condicion: [] };

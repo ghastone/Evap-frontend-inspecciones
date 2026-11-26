@@ -1,3 +1,4 @@
+// EVAP v67 - GRAFICO BRIX PARA PDF, SIN ALTERAR LA VISTA PREVIA
 // EVAP v44 - OBSERVACIONES COHERENTES CON EL ESTADO Y LAS SUMATORIAS
 // Conserva los parámetros vigentes de v42 y el PDF móvil de v43.
 import React, { useEffect, useState } from 'react';
@@ -228,7 +229,7 @@ const FotoInforme = ({ titulo, src, posicion = '50% 50%', zoom = 1 }) => (
 
 // ================= PLANTILLA PRINCIPAL =================
 
-const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, usarParametrosVigentes = false }, ref) => {
+const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, usarParametrosVigentes = false, modoPdf = false }, ref) => {
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
   const snapshot = datos?.parametrosSnapshot || datos?.parametros_snapshot || null;
   const tieneSnapshot = !!(snapshot?.calidad?.length || snapshot?.condicion?.length);
@@ -748,9 +749,11 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
           <TituloModulo numero="5" titulo="Distribución de sólidos solubles (°Brix)" width="w-[240px]" />
 
-          <div className="flex-1 w-full min-h-[60px]">
+          {/* En PDF el historial genera un PNG local de estas mismas cuatro
+              distribuciones. La vista previa conserva el Recharts original. */}
+          <div className="flex-1 w-full min-h-[60px]" data-informe-brix-pdf={modoPdf ? JSON.stringify(brixDataArr) : undefined}>
 
-            <ResponsiveContainer width="100%" height="100%">
+            {!modoPdf && <ResponsiveContainer width="100%" height="100%">
 
               {/* padding: 12px distribuye las etiquetas más cerca del borde, y left: -35 elimina el desfase del Eje Y */}
 
@@ -774,7 +777,7 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
               </BarChart>
 
-            </ResponsiveContainer>
+            </ResponsiveContainer>}
 
           </div>
 

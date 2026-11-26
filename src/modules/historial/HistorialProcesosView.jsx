@@ -1,3 +1,4 @@
+// EVAP v67 - PDF: GRAFICO BRIX PNG Y CAPTURA COMPLETA
 // EVAP v65 - EDITOR DE CAJAS MOVIL Y REAPERTURA DE PROCESOS
 // EVAP v45 - VISOR TÁCTIL SIN BARRA DE ZOOM Y PDF OPTIMIZADO CON LA MISMA CALIDAD
 // Conserva la calificación con parámetros vigentes de EVAP v42.
@@ -293,6 +294,107 @@ const esperarFuentesInforme = async () => {
       new Promise(resolve => { temporizador = setTimeout(resolve, 4000); }),
     ]);
   } finally { clearTimeout(temporizador); }
+};
+
+// PDF: dibujar las barras de la misma distribucion que la vista previa,
+// sin depender del ResizeObserver, de SVG fuera de pantalla o de animaciones.
+// La imagen se crea a 3x en el navegador, sin consultar otra API ni la red.
+const crearImagenBrixInforme = (datos, ancho, alto) => {
+  const rangos = ['< 14', '14 - 16', '16 - 18', '> 18'];
+  if (!Array.isArray(datos) || datos.length !== rangos.length ||
+      datos.some((fila, i) => !fila || fila.name !== rangos[i] ||
+        ['Light', 'Dark'].some(color => !Number.isFinite(fila[color]) || fila[color] < 0 || fila[color] > 100 + 1e-8))) {
+    throw new Error('La distribucion de solidos solubles no es valida.');
+  }
+  if (!Number.isFinite(ancho) || !Number.isFinite(alto) || ancho < 180 || alto < 50) {
+    throw new Error('No se pudo dimensionar el grafico de solidos solubles del informe.');
+  }
+  const canvas = document.createElement('canvas');
+  const escala = 3;
+  canvas.width = Math.ceil(ancho * escala);
+  canvas.height = Math.ceil(alto * escala);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('No se pudo preparar el grafico de solidos solubles.');
+    ctx.scale(canvas.width / ancho, canvas.height / alto);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, ancho, alto);
+    const margen = 8;
+    const arriba = 15;
+    const base = alto - 19;
+    const altura = base - arriba;
+    const paso = (ancho - 2 * margen) / rangos.length;
+    const distancia = Math.min(29, paso * 0.46);
+    const barra = Math.min(16, distancia - 3);
+    // Porcentajes sobre una escala comun 0-100; no se recalculan los datos.
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([3, 3]);
+    for (let i = 0; i <= 4; i += 1) {
+      const y = base - altura * i / 4;
+      ctx.beginPath(); ctx.moveTo(margen, y); ctx.lineTo(ancho - margen, y); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const colores = { Light: '#fca5a5', Dark: '#650a0a' };
+    datos.forEach((fila, indice) => {
+      const centro = margen + paso * (indice + 0.5);
+      ['Light', 'Dark'].forEach((color, j) => {
+        const valor = Math.min(100, fila[color]);
+        if (valor === 0) return;
+        const h = altura * valor / 100;
+        const xCentro = centro + (j === 0 ? -distancia / 2 : distancia / 2);
+        const x = xCentro - barra / 2;
+        const y = base - h;
+        const r = Math.min(2, h, barra / 2);
+        ctx.fillStyle = colores[color];
+        ctx.beginPath();
+        ctx.moveTo(x, base); ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.lineTo(x + barra - r, y);
+        ctx.quadraticCurveTo(x + barra, y, x + barra, y + r);
+        ctx.lineTo(x + barra, base); ctx.closePath(); ctx.fill();
+        ctx.font = '700 10px Inter, Arial, sans-serif';
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(`${valor.toFixed(0)}%`, xCentro, Math.max(6, y - 6));
+      });
+      ctx.font = '500 10px Inter, Arial, sans-serif';
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(fila.name, centro, base + 12);
+    });
+    const imagen = canvas.toDataURL('image/png');
+    if (!imagen.startsWith('data:image/png;base64,') || imagen.length < 100) {
+      throw new Error('El grafico de solidos solubles no pudo convertirse a PNG.');
+    }
+    return imagen;
+  } finally {
+    canvas.width = 1; canvas.height = 1;
+  }
+};
+
+// Solo se modifica el contenedor vacio del informe de captura. La vista
+// previa y sus graficos no se tocan. Esperar la imagen antes de html2canvas.
+const prepararGraficoBrixInforme = async reporte => {
+  const contenedor = reporte.querySelector('[data-informe-brix-pdf]');
+  if (!contenedor) throw new Error('Actualiza tambien PlantillaInforme.jsx a v67 antes de preparar el PDF.');
+  const datos = JSON.parse(contenedor.getAttribute('data-informe-brix-pdf'));
+  const ancho = contenedor.clientWidth;
+  const alto = contenedor.clientHeight;
+  const imagen = reporte.ownerDocument.createElement('img');
+  imagen.alt = 'Distribucion de solidos solubles (Light y Dark)';
+  imagen.setAttribute('data-informe-brix-imagen', 'true');
+  imagen.width = ancho;
+  imagen.height = alto;
+  Object.assign(imagen.style, { display: 'block', width: `${ancho}px`, height: `${alto}px`, maxWidth: '100%' });
+  imagen.src = crearImagenBrixInforme(datos, ancho, alto);
+  // El contenedor es deliberadamente vacio en modoPdf; no pertenece a la
+  // vista previa interactiva. Reemplazar una imagen previa permite reintentos.
+  contenedor.replaceChildren(imagen);
+  await esperarImagenInforme(imagen);
+  if (!imagen.isConnected || imagen.naturalWidth < ancho || imagen.naturalHeight < alto) {
+    throw new Error('El grafico de solidos solubles no esta listo para la captura.');
+  }
 };
 
 // Mantiene PNG sin pérdida. La vía binaria evita crear una cadena base64
@@ -1163,6 +1265,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       // Tipografía e imágenes se esperan juntas, conservando los controles de
       // carga y los tiempos límite de v43, sin añadir esperas secuenciales.
       await Promise.all([esperarFuentesInforme(), ...imagenes.map(imagen => esperarImagenInforme(imagen))]);
+      comprobarTrabajo();
+      await prepararGraficoBrixInforme(reporteRef.current);
       comprobarTrabajo();
       await new Promise(resolve => {
         const temporizador = setTimeout(resolve, 400);
@@ -2430,8 +2534,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         )}
         {/* El render de captura queda fuera de ancestros con transform/overflow. */}
         {datosReporte && createPortal(
-          <div aria-hidden="true" style={{ position: 'fixed', top: 0, left: '-10000px', zIndex: -1000, pointerEvents: 'none' }}>
-            <PlantillaInforme ref={reporteRef} datos={datosReporte} parametros={datosReporte.parametrosInforme} usarParametrosVigentes />
+          <div aria-hidden="true" style={{ position: 'fixed', top: 0, left: '-10000px', width: 816, height: 1056, zIndex: -1000, pointerEvents: 'none' }}>
+            <PlantillaInforme ref={reporteRef} datos={datosReporte} parametros={datosReporte.parametrosInforme} usarParametrosVigentes modoPdf />
           </div>,
           document.body,
         )}
