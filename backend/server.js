@@ -556,6 +556,11 @@ async function resolverProcesoTemperatura(client, fechaHora) {
       AND p.hora_inicio IS NOT NULL
       AND p.hora_inicio <= $1::timestamp
       AND ((p.hora_fin IS NOT NULL AND p.hora_fin >= $1::timestamp) OR (p.hora_fin IS NULL AND p.estado = 'En curso'))
+      AND NOT EXISTS (
+        SELECT 1 FROM proceso_reanudaciones r WHERE r.proceso_id=p.id
+          AND (r.cerrado_en IS NULL OR $1::timestamp > r.cerrado_en)
+          AND $1::timestamp < r.reanudado_en
+      )
     ORDER BY p.hora_inicio DESC, p.id DESC
   `, [fechaHora]);
   if (!result.rows.length) return { estado: 'pendiente', procesoId: null, numProceso: null, candidatos: [] };
@@ -575,6 +580,11 @@ async function reasociarTemperaturasPorProceso(client, procesoId) {
     WHERE th.proceso_id=$1 OR (
       p.hora_inicio IS NOT NULL AND th.fecha_hora >= p.hora_inicio AND
       ((p.hora_fin IS NOT NULL AND th.fecha_hora <= p.hora_fin) OR (p.hora_fin IS NULL AND p.estado='En curso'))
+      AND NOT EXISTS (
+        SELECT 1 FROM proceso_reanudaciones r WHERE r.proceso_id=p.id
+          AND (r.cerrado_en IS NULL OR th.fecha_hora > r.cerrado_en)
+          AND th.fecha_hora < r.reanudado_en
+      )
     )
     ORDER BY th.fecha_hora
   `, [procesoId]);
@@ -795,6 +805,20 @@ pool.connect()
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS hora_inicio TIMESTAMP;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS hora_fin TIMESTAMP;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS fecha DATE;');
+      // v65: auditoria aditiva de reaperturas. No modifica cajas ni informes existentes.
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS proceso_reanudaciones (
+          id BIGSERIAL PRIMARY KEY,
+          proceso_id INTEGER NOT NULL REFERENCES procesos(id) ON DELETE CASCADE,
+          estado_anterior TEXT NOT NULL,
+          cerrado_en TIMESTAMP,
+          reanudado_en TIMESTAMP NOT NULL,
+          usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
+          CHECK (cerrado_en IS NULL OR cerrado_en <= reanudado_en)
+        );
+        CREATE INDEX IF NOT EXISTS idx_proceso_reanudaciones_proceso ON proceso_reanudaciones(proceso_id);
+      `);
+      console.log('[EVAP] Estructura de reapertura de procesos verificada.');
       console.log('✅ Columnas hora_inicio, hora_fin y fecha verificadas.');
       await asegurarEstructuraTemperaturas(client);
       console.log('✅ Estructura de Digitación / Temperatura en línea verificada.');
@@ -1703,6 +1727,118 @@ app.get('/api/procesos/colaborativo/activo-detalle', async (req, res) => {
     res.status(500).json({ error: 'No fue posible obtener el proceso activo.' });
   } finally { client.release(); }
 });
+// v65 - Retomar un proceso cerrado desde Historial, sin duplicar el registro.
+// La autorizacion se comprueba en PostgreSQL y no se confia en usuarioId del cliente.
+function permisoRetomarProceso(usuario) {
+  if (!usuario) return false;
+  if (usuario.role === 'admin') return true;
+  const permisos = usuario.permisos && typeof usuario.permisos === 'object' && !Array.isArray(usuario.permisos) ? usuario.permisos : {};
+  const defectoCrear = usuario.role === 'qc' || usuario.role === 'qc_avanzado';
+  const defectoHistorial = defectoCrear || usuario.role === 'gerencia';
+  const tiene = (clave, defecto) => Object.prototype.hasOwnProperty.call(permisos, clave) ? permisos[clave] === true : defecto;
+  return tiene('crear_proceso', defectoCrear) && tiene('ver_historial', defectoHistorial);
+}
+async function autorizarRetomarProceso(req, res, next) {
+  try {
+    if (req.body?.plantaId !== PLANTA_ID) {
+      return res.status(409).json({ code: 'PLANTA_INCORRECTA', error: 'La planta de la sesion no coincide con el backend. No se realizaron cambios.' });
+    }
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
+    if (!bearer) return res.status(401).json({ error: 'Vuelve a iniciar sesion para retomar procesos.' });
+    const clave = hashTokenTemperaturas(bearer[1]);
+    const sesion = sesionesEliminarTemperaturas.get(clave);
+    if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
+      sesionesEliminarTemperaturas.delete(clave);
+      return res.status(401).json({ error: 'La sesion vencio. Vuelve a iniciar sesion en esta planta.' });
+    }
+    const { rows } = await pool.query('SELECT id, username, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
+    if (!rows.length) return res.status(401).json({ error: 'Tu cuenta ya no esta disponible.' });
+    if (!permisoRetomarProceso(rows[0])) return res.status(403).json({ error: 'No tienes permiso para crear procesos y consultar el historial.' });
+    req.usuarioRetomarProceso = rows[0];
+    return next();
+  } catch (error) {
+    console.error('[EVAP] Error autorizando reapertura:', error);
+    return res.status(500).json({ error: 'No se pudo verificar la autorizacion para retomar.' });
+  }
+}
+// Bloquea editores del historial que hayan quedado abiertos durante una reapertura.
+async function verificarProcesoCerradoParaHistorial(client, id, revision) {
+  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
+    throw Object.assign(new Error('Identificador de proceso no valido.'), { status: 400 });
+  }
+  await client.query('SELECT pg_advisory_xact_lock(20261007, $1)', [id]);
+  const { rows } = await client.query(`SELECT p.estado,
+    (SELECT COUNT(*)::int FROM proceso_reanudaciones r WHERE r.proceso_id=p.id) AS "revisionReapertura"
+    FROM procesos p WHERE p.id=$1 FOR UPDATE OF p`, [id]);
+  if (!rows.length) throw Object.assign(new Error('El proceso ya no existe.'), { status: 404 });
+  if (rows[0].estado === 'En curso') throw Object.assign(new Error('El proceso esta En curso. No se puede modificar ni eliminar desde el historial.'), { status: 409, code: 'PROCESO_ACTIVO' });
+  const actual = Number(rows[0].revisionReapertura);
+  if ((revision == null && actual > 0) || (revision != null && (!Number.isSafeInteger(revision) || revision !== actual))) {
+    throw Object.assign(new Error('El proceso fue retomado desde que abriste el historial. Recarga el historial antes de modificarlo.'), { status: 409, code: 'HISTORIAL_DESACTUALIZADO' });
+  }
+}
+app.post('/api/procesos/:id/retomar', autorizarRetomarProceso, async (req, res) => {
+  const id = Number(req.params.id);
+  const { numProceso, estadoEsperado, revisionReapertura } = req.body || {};
+  if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647 ||
+      !Number.isSafeInteger(Number(numProceso)) || Number(numProceso) < 1 ||
+      typeof estadoEsperado !== 'string' || estadoEsperado === 'En curso' ||
+      !Number.isSafeInteger(revisionReapertura) || revisionReapertura < 0) {
+    return res.status(400).json({ error: 'Los datos del proceso a retomar no son validos. Recarga el historial.' });
+  }
+  let client;
+  let iniciada = false;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN'); iniciada = true;
+    // Mismo bloqueo global que iniciar/descartar/finalizar; nunca abrir dos procesos.
+    await client.query('SELECT pg_advisory_xact_lock($1)', [20261008]);
+    await verificarProcesoCerradoParaHistorial(client, id, revisionReapertura);
+    const activos = await client.query(`SELECT id, num_proceso AS "numProceso" FROM procesos WHERE estado='En curso' ORDER BY id DESC LIMIT 1`);
+    if (activos.rows.length) {
+      throw Object.assign(new Error(`El proceso N° ${activos.rows[0].numProceso} esta En curso. Finalizalo o cancelalo antes de retomar otro.`), { status: 409, code: 'PROCESO_ACTIVO' });
+    }
+    const horaReapertura = new Date().toISOString();
+    const { rows } = await client.query(`
+      SELECT p.id, p.num_proceso AS "numProceso", p.fecha, p.estado, p.categoria,
+             p.hora_inicio AS "horaInicio", p.hora_fin > $2::timestamp AS "cierreFuturo",
+             p.hora_inicio > $2::timestamp AS "inicioFuturo",
+             e.nombre AS exportadora, h.csg, h.productor, h.nombre_huerto AS huerto, v.nombre AS variedad
+      FROM procesos p JOIN exportadoras e ON p.exportadora_id=e.id
+      JOIN huertos h ON p.huerto_id=h.id JOIN variedades v ON p.variedad_id=v.id
+      WHERE p.id=$1 FOR UPDATE OF p`, [id, horaReapertura]);
+    const proceso = rows[0];
+    if (!proceso || Number(proceso.numProceso) !== Number(numProceso) || proceso.estado !== estadoEsperado) {
+      throw Object.assign(new Error('El proceso cambio. Recarga el historial y vuelve a seleccionarlo.'), { status: 409, code: 'HISTORIAL_DESACTUALIZADO' });
+    }
+    if (proceso.cierreFuturo || proceso.inicioFuturo) throw Object.assign(new Error('Las fechas del proceso son posteriores a la hora actual. Revisa el reloj y los datos antes de retomar.'), { status: 409 });
+    // Registrar el cierre anterior para no asociar mediciones tomadas durante la pausa.
+    await client.query(`INSERT INTO proceso_reanudaciones (proceso_id, estado_anterior, cerrado_en, reanudado_en, usuario_id)
+      SELECT id, estado, hora_fin, $2::timestamp, $3 FROM procesos WHERE id=$1`, [id, horaReapertura, req.usuarioRetomarProceso.id]);
+    const actualizado = await client.query(`UPDATE procesos SET estado='En curso', hora_fin=NULL,
+      hora_inicio=COALESCE(hora_inicio, $2::timestamp) WHERE id=$1 RETURNING hora_inicio AS "horaInicio"`, [id, horaReapertura]);
+    const cajasPrevias = await cargarCajasProcesoColaborativo(client, id);
+    const numerosGuardados = cajasPrevias.map(c => Number(c.numCaja)).filter(n => Number.isInteger(n) && n > 0);
+    const nextCaja = numerosGuardados.length ? Math.max(...numerosGuardados) + 1 : 1;
+    const clientId = `retomar-${PLANTA_ID}-${id}-${crypto.randomBytes(16).toString('hex')}`;
+    await client.query('COMMIT'); iniciada = false;
+    // Solo se limpian las sesiones/reservas antiguas de ESTE proceso, no la planta entera.
+    limpiarSesionesProceso(id); limpiarReservasProceso(id);
+    const nextCajaVisual = reservarCajaCliente(id, clientId, numerosGuardados, nextCaja, {
+      usuarioId: req.usuarioRetomarProceso.id, username: req.usuarioRetomarProceso.username
+    }) || nextCaja;
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, plantaId: PLANTA_ID, procesoId: id, numProceso: proceso.numProceso,
+      exportadora: proceso.exportadora, csg: proceso.csg, variedad: proceso.variedad, categoria: proceso.categoria,
+      productor: proceso.productor, huerto: proceso.huerto, horaInicio: actualizado.rows[0].horaInicio,
+      cajasPrevias, clientId, nextCaja, nextCajaVisual, revisionReapertura: revisionReapertura + 1, estado: 'En curso' });
+  } catch (error) {
+    if (iniciada && client) await client.query('ROLLBACK').catch(() => {});
+    console.error('[EVAP] Error retomando proceso:', error);
+    return res.status(error.status || 500).json({ code: error.code, error: error.status ? error.message : 'No se pudo retomar el proceso. Consulta el proceso activo antes de reintentar.' });
+  } finally { if (client) client.release(); }
+});
+
 // Crea un proceso SOLO si no existe otro En curso. Si ya existe el mismo número, se une.
 app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
   const client = await pool.connect();
@@ -2107,6 +2243,7 @@ app.get('/api/inspecciones', async (req, res) => {
       SELECT p.id, p.fecha, p.num_proceso as "numProceso", p.estado, p.categoria,
         p.hora_inicio as "horaInicio", p.hora_fin as "horaFin",
         p.parametros_snapshot as "parametrosSnapshot",
+        (SELECT COUNT(*)::int FROM proceso_reanudaciones r WHERE r.proceso_id=p.id) AS "revisionReapertura",
         e.nombre as exportadora, h.csg, h.productor,
         h.nombre_huerto as huerto, v.nombre as variedad
       FROM procesos p
@@ -2198,8 +2335,10 @@ app.put('/api/inspecciones/:id', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const procesoId = req.params.id;
+    const procesoId = Number(req.params.id);
+    await verificarProcesoCerradoParaHistorial(client, procesoId, req.body?.revisionReapertura);
     const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin, fecha } = req.body;
+    if (estado === 'En curso') throw Object.assign(new Error('Usa Retomar proceso para reabrir una inspeccion.'), { status: 409 });
     const categoriaEnviada = Object.prototype.hasOwnProperty.call(req.body || {}, 'categoria')
       ? validarCategoriaProceso(req.body.categoria) : null;
     if (numProceso && exportadora && csg && variedad) {
@@ -2234,7 +2373,7 @@ app.put('/api/inspecciones/:id', async (req, res) => {
     res.json({ success: true, message: 'Proceso actualizado correctamente' });
   } catch (error) {
     await client.query('ROLLBACK');
-    res.status(error.status || 500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message, code: error.code });
   } finally { client.release(); }
 });
 app.delete('/api/inspecciones/:id', async (req, res) => {
@@ -2248,7 +2387,8 @@ app.delete('/api/inspecciones/:id', async (req, res) => {
     const puedeEliminar = usuario.role === 'admin' || usuario.permisos?.eliminar_procesos === true;
     if (!puedeEliminar) return res.status(403).json({ error: 'Tu usuario no tiene permiso para eliminar procesos.' });
     await client.query('BEGIN');
-    const procesoId = parseInt(req.params.id, 10);
+    const procesoId = Number(req.params.id);
+    await verificarProcesoCerradoParaHistorial(client, procesoId, req.body?.revisionReapertura);
     await client.query(`UPDATE temperatura_horas SET proceso_id=NULL, estado_asociacion='pendiente', updated_at=NOW() WHERE proceso_id=$1`, [procesoId]);
     await client.query('DELETE FROM caja_defectos WHERE caja_id IN (SELECT id FROM cajas WHERE proceso_id = $1)', [procesoId]);
     await client.query('DELETE FROM cajas WHERE proceso_id = $1', [procesoId]);
@@ -2257,7 +2397,7 @@ app.delete('/api/inspecciones/:id', async (req, res) => {
     res.json({ success: true, message: 'Proceso eliminado con éxito' });
   } catch (error) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message, code: error.code });
   } finally { client.release(); }
 });
 app.get('/api/procesos/:id/informe', async (req, res) => {

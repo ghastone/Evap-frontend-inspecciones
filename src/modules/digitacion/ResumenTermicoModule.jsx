@@ -1,4 +1,4 @@
-// EVAP v62 - Banner historico mas ligero y titulos sin iconos. Requiere resumenTermicoDatos.js v58.
+// EVAP v64 - Encabezado movil de dos filas; conserva los cambios v62. Requiere resumenTermicoDatos.js v58.
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Menu, Thermometer, History, Clock3, ShieldCheck, CalendarDays, RefreshCw, AlertCircle } from 'lucide-react';
 import { API_URL } from '../../config/api.js';
@@ -536,6 +536,21 @@ const estilos = `
   .rt-compliance-section-heading{align-items:flex-start;gap:7px;margin-bottom:9px}
   .rt-compliance-key{justify-content:flex-start;margin-left:0;gap:6px 10px}
   .rt-compliance-key span{font-size:9px;gap:4px}
+}
+
+/* EVAP v64: en movil, reservar toda la primera fila al titulo y menu. */
+@media(max-width:767px){
+  .rt-topbar.rt-title-strip{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:center;column-gap:8px;row-gap:6px;padding:8px 10px;border-radius:15px;min-height:0}
+  .rt-title-strip .rt-menu-compact{grid-column:1;grid-row:1;width:32px;height:32px}
+  .rt-title-strip .rt-heading{grid-column:2;grid-row:1;min-width:0}
+  .rt-title-strip .rt-heading:first-child{grid-column:1/-1}
+  .rt-title-strip .rt-heading h1{font-size:15px;line-height:1.3;letter-spacing:-.2px;gap:6px;white-space:normal;word-break:normal;overflow-wrap:break-word}
+  .rt-title-strip .rt-topbar-actions{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;width:100%;min-width:0}
+  .rt-title-strip .rt-sync{width:auto;min-width:0;margin:0;gap:6px;justify-content:space-between}
+  .rt-title-strip .rt-sync-status{min-width:0;text-align:left;font-size:10px;line-height:1.3;margin:0;white-space:normal;overflow-wrap:break-word}
+  .rt-title-strip .rt-sync-status b{display:block;margin:0}
+  .rt-title-strip .rt-sync .rt-icon-button{width:34px;height:34px}
+  .rt-title-strip .rt-date-pill{min-height:34px;padding:5px 8px;font-size:10px;gap:5px}
 }
 
 @media(prefers-reduced-motion:reduce){.evap-resumen-termico *,.evap-resumen-termico *::before,.evap-resumen-termico *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.rt-trend-line{stroke-dasharray:none;stroke-dashoffset:0}.rt-trend-area{opacity:.12}.rt-panel:hover,.rt-compliance-card:hover,.rt-metric:hover,.rt-thermo-panel:hover{transform:none}.rt-value-badge,.rt-metric-pop{opacity:1}.rt-thermo-fill{transform:none}}

@@ -1,3 +1,4 @@
+// EVAP v65 - EDITOR DE CAJAS MOVIL Y REAPERTURA DE PROCESOS
 // EVAP v45 - VISOR TÁCTIL SIN BARRA DE ZOOM Y PDF OPTIMIZADO CON LA MISMA CALIDAD
 // Conserva la calificación con parámetros vigentes de EVAP v42.
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
@@ -659,7 +660,7 @@ function DialogoPdfInforme({ documento, onCerrar, onCompartir, onReintentar, onV
 }
 
 
-export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null, userRole, usuarioId, usuarioNombre, puedeEditar = false, puedeEliminar = false }) {
+export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null, userRole, usuarioId, usuarioNombre, puedeEditar = false, puedeEliminar = false, puedeRetomar = false, usuarioActual = null, onRetomarProceso = null }) {
   const [procesos, setProcesos] = useState([]);
   const [cargando, setCargando] = useState(true);
   const [procesoSeleccionado, setProcesoSeleccionado] = useState(null);
@@ -700,7 +701,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     }
     const rect = evento.currentTarget.getBoundingClientRect();
     const ancho = 256;
-    const altoEstimado = (puedeEditar ? 56 : 0) + (puedeEliminar ? 56 : 0) + 62;
+    const altoEstimado = (puedeEditar ? 56 : 0) + (puedeEliminar ? 56 : 0) + (puedeRetomar && onRetomarProceso ? 56 : 0) + 62;
     const margen = 10;
     const izquierda = Math.max(margen, Math.min(rect.right - ancho, window.innerWidth - ancho - margen));
     const cabeAbajo = window.innerHeight - rect.bottom >= altoEstimado + margen;
@@ -734,6 +735,10 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     };
   }, [menuProcesoAbiertoId, menuEscritorioPosicion]);
   const [procesoAEliminar, setProcesoAEliminar] = useState(null);
+  const [procesoARetomar, setProcesoARetomar] = useState(null);
+  const [retomando, setRetomando] = useState(false);
+  const [errorRetomar, setErrorRetomar] = useState('');
+  const retomarEnCursoRef = useRef(false);
   // Paginación de lista
   const [paginaActual, setPaginaActual] = useState(1);
   const [busquedaMovil, setBusquedaMovil] = useState('');
@@ -763,7 +768,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   const compartiendoPdfRef = useRef(false);
   const urlsPdfRef = useRef(new Set());
   const temporizadoresPdfRef = useRef(new Set());
-  const informeModalAbierto = Boolean(datosVistaPrevia || panelPdf);
+  const informeModalAbierto = Boolean(datosVistaPrevia || panelPdf || procesoARetomar || cajaIndexEditandoModal !== null);
   useEffect(() => {
     if (!informeModalAbierto) return;
     const anterior = document.body.style.overflow;
@@ -1348,6 +1353,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         variedad: procesoEnEdicion.variedad,
         categoria: categoriaNormalizada(procesoEnEdicion.categoria),
         estado: ['En curso', 'Cancelado'].includes(procesoEnEdicion.estado) ? procesoEnEdicion.estado : metricas.nota !== '-' ? metricas.nota : 'Sin evaluación',
+        revisionReapertura: Number(procesoEnEdicion.revisionReapertura ?? 0),
         cajas: (procesoEnEdicion.cajas || []).map(({ esNuevaCaja, ...c }) => c),
         productor: procesoEnEdicion.productor,
         huerto: procesoEnEdicion.huerto
@@ -1432,6 +1438,58 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     });
     if (cajaIndexEditandoModal === index) setCajaIndexEditandoModal(null);
   };
+  const solicitarRetomarProceso = proceso => {
+    if (!puedeRetomar || !onRetomarProceso || !proceso || proceso.estado === 'En curso' || retomarEnCursoRef.current) return;
+    setMenuProcesoAbiertoId(null);
+    setMenuEscritorioPosicion(null);
+    setErrorRetomar('');
+    setProcesoARetomar(proceso);
+  };
+  const ejecutarRetomarProceso = async () => {
+    if (!puedeRetomar || !onRetomarProceso || !procesoARetomar || retomarEnCursoRef.current) return;
+    const id = Number(procesoARetomar.id ?? procesoARetomar._id);
+    const numero = Number(procesoARetomar.numProceso);
+    retomarEnCursoRef.current = true;
+    setRetomando(true); setErrorRetomar('');
+    try {
+      const plantaSesion = String(usuarioActual?.plantaId ?? usuarioActual?.planta_id ?? '').trim().toUpperCase();
+      const token = usuarioActual?.tokenTemperaturas;
+      if (!['MAQ', 'ROS'].includes(plantaSesion) || typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+        throw new Error('Vuelve a iniciar sesión en esta planta para retomar el proceso.');
+      }
+      if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(numero) || numero < 1) throw new Error('No se pudo identificar el proceso. Recarga el historial.');
+      const planta = await obtenerPlantaInforme();
+      if (planta.plantaId !== plantaSesion) throw new Error('La planta de tu sesión no coincide con la del backend. No se enviaron cambios.');
+      validarPlantaDatosInforme(procesoARetomar, planta);
+      const respuesta = await fetch(`${API_URL}/api/procesos/${id}/retomar`, {
+        method: 'POST', cache: 'no-store', redirect: 'error', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ plantaId: plantaSesion, numProceso: numero,
+          estadoEsperado: procesoARetomar.estado, revisionReapertura: Number(procesoARetomar.revisionReapertura ?? 0) })
+      });
+      const datos = await respuesta.json().catch(() => ({}));
+      if (!respuesta.ok || datos.success !== true) throw new Error(datos.error || `No se pudo retomar el proceso (HTTP ${respuesta.status}). Comprueba que el backend v65 esté instalado.`);
+      if (datos.plantaId !== plantaSesion || Number(datos.procesoId) !== id || Number(datos.numProceso) !== numero || datos.estado !== 'En curso' || !Array.isArray(datos.cajasPrevias) || !datos.clientId) {
+        throw new Error('El servidor devolvió datos inesperados. Comprueba Nuevo proceso antes de volver a intentar.');
+      }
+      // Las cajas se toman del servidor, no del listado ni del borrador del historial.
+      onRetomarProceso({
+        numProceso: String(datos.numProceso), exportadoraSel: datos.exportadora, csgSel: datos.csg,
+        variedadSel: datos.variedad, categoria: datos.categoria, productorNombre: datos.productor,
+        huertoNombre: datos.huerto, procesoIdBD: datos.procesoId,
+        nextCajaColaborativa: Number(datos.nextCajaVisual || datos.nextCaja) || 1,
+        cajasPreviasColaborativas: datos.cajasPrevias, clientIdColaborativo: datos.clientId,
+        isColaborativo: true, horaInicioAsignada: datos.horaInicio, plantaId: datos.plantaId,
+        usuarioId: usuarioActual.id, username: usuarioActual.username
+      });
+      setProcesoARetomar(null);
+    } catch (error) {
+      setErrorRetomar(error.message || 'No se pudo retomar. Comprueba Nuevo proceso antes de reintentar.');
+    } finally {
+      retomarEnCursoRef.current = false;
+      setRetomando(false);
+    }
+  };
   const solicitarEliminarProceso = (proceso) => {
     if (!puedeEliminar) return;
     setProcesoAEliminar(proceso);
@@ -1441,7 +1499,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     if (!procesoAEliminar || !puedeEliminar) return;
     const id = procesoAEliminar.id || procesoAEliminar._id;
     try {
-      const response = await fetch(`${API_URL}/api/inspecciones/${id}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuarioId }) });
+      const response = await fetch(`${API_URL}/api/inspecciones/${id}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ usuarioId, revisionReapertura: Number(procesoAEliminar.revisionReapertura ?? 0) }) });
       if (response.ok) {
         setProcesos(prev => prev.filter(p => (p.id || p._id) !== id));
         if (procesoSeleccionado?.id === id) setProcesoSeleccionado(null);
@@ -1884,6 +1942,11 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
                                 <Edit3 className="h-4 w-4 text-blue-600" /> Editar proceso {isEnCurso ? '(En curso)' : ''}
                               </button>
                             )}
+                            {puedeRetomar && onRetomarProceso && !isEnCurso && (
+                              <button type="button" onClick={() => solicitarRetomarProceso(proc)} className="flex w-full items-center gap-2.5 px-3 py-3 text-[12px] font-semibold text-emerald-700 hover:bg-emerald-50">
+                                <RefreshCw className="h-4 w-4" /> Retomar proceso
+                              </button>
+                            )}
                             <button type="button" disabled={isEnCurso || generandoReporteId !== null} onClick={() => { setMenuProcesoAbiertoId(null); descargarPDF(id); }} className="flex w-full items-center gap-2.5 px-3 py-3 text-[12px] font-semibold text-slate-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-40">
                               <Download className="h-4 w-4 text-emerald-600" /> {generandoReporteId === id ? 'Preparando PDF...' : 'Guardar o compartir PDF'}
                             </button>
@@ -2231,6 +2294,11 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
                                       </div>
                                     </button>
                                   )}
+                                  {puedeRetomar && onRetomarProceso && !isEnCurso && (
+                                    <button type="button" onClick={() => solicitarRetomarProceso(proc)} className="flex w-full items-center gap-3 px-4 py-3.5 text-xs font-bold text-emerald-700 transition-colors hover:bg-emerald-50">
+                                      <RefreshCw className="w-4 h-4" /> Retomar proceso
+                                    </button>
+                                  )}
                                   <button
                                     onClick={() => !isEnCurso && descargarPDF(proc.id)}
                                     disabled={generandoReporteId !== null || isEnCurso}
@@ -2310,6 +2378,21 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
             </div>
           </div>
         </div>
+        {procesoARetomar && puedeRetomar && createPortal(
+          <div className="fixed inset-0 z-[500] flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm" style={{ height: '100dvh' }} onClick={e => e.stopPropagation()}>
+            <div role="dialog" aria-modal="true" aria-labelledby="evap-retomar-titulo" className="w-full max-w-md max-h-full overflow-y-auto rounded-[2rem] border border-slate-200 bg-white p-5 shadow-2xl sm:p-7">
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-100 bg-emerald-50 text-emerald-700"><RefreshCw className="h-6 w-6" /></div>
+              <h3 id="evap-retomar-titulo" className="text-lg font-black text-slate-900">Retomar proceso N° {procesoARetomar.numProceso}</h3>
+              <p className="mt-2 text-sm leading-relaxed text-slate-600">La inspección volverá a estar En curso y se activará el Dashboard en vivo. Se conservarán las cajas guardadas, los defectos, las fotografías y la categoría.</p>
+              <p className="mt-3 rounded-xl border border-amber-100 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">No puede existir otro proceso activo en esta planta. Cierra las pestañas antiguas de esta inspección. Se descartará cualquier borrador local anterior de este proceso en este dispositivo; las cajas guardadas se mantienen.</p>
+              {errorRetomar && <p role="alert" className="mt-3 rounded-xl border border-rose-100 bg-rose-50 p-3 text-xs leading-relaxed text-rose-700">{errorRetomar}</p>}
+              <div className="mt-5 grid grid-cols-2 gap-2">
+                <button type="button" disabled={retomando} onClick={() => { setProcesoARetomar(null); setErrorRetomar(''); }} className="min-h-[44px] rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 disabled:opacity-50">Cancelar</button>
+                <button type="button" disabled={retomando} onClick={ejecutarRetomarProceso} className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-[#E96008] px-3 py-2 text-xs font-bold text-white disabled:opacity-60">{retomando ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} {retomando ? 'Retomando...' : 'Retomar inspección'}</button>
+              </div>
+            </div>
+          </div>, document.body
+        )}
         {/* MODAL ELIMINAR Y VISTA PREVIA */}
         {procesoAEliminar && puedeEliminar && (
           <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
@@ -2504,57 +2587,61 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         </div>
       </div>
       {/* MODAL DETALLADO PARA EDITAR LA REVISIÓN DE UNA CAJA */}
-      {cajaEditandoModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-[2rem] shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-y-auto p-6 md:p-8 flex flex-col gap-5 border border-slate-100 relative">
-            <div className="flex justify-between items-center border-b border-slate-100 pb-4">
-              <div><h3 className="font-black text-slate-900 text-lg md:text-xl">Editando Caja #{cajaIndexEditandoModal + 1}</h3><p className="text-xs text-slate-400 font-medium">Ajusta los parámetros técnicos y conteo de defectos para esta caja</p></div>
-              <button onClick={() => setCajaIndexEditandoModal(null)} className="p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"><X className="w-5 h-5" /></button>
+      {cajaEditandoModal && createPortal(
+        <div className="fixed inset-0 z-[500] h-full bg-slate-900/60 backdrop-blur-sm flex items-center justify-center box-border p-3 sm:p-4" style={{ height: '100dvh', paddingTop: 'max(12px, env(safe-area-inset-top, 0px))', paddingBottom: 'max(12px, env(safe-area-inset-bottom, 0px))' }} onClick={e => e.stopPropagation()}>
+          <div role="dialog" aria-modal="true" aria-labelledby="evap-editar-caja-titulo" className="bg-white rounded-[2rem] shadow-2xl w-full max-w-4xl max-h-full md:max-h-[90vh] min-h-0 overflow-hidden p-4 sm:p-6 md:p-8 flex flex-col gap-3 md:gap-5 border border-slate-100 relative">
+            <div className="flex shrink-0 justify-between items-center gap-2 border-b border-slate-100 pb-3 md:pb-4">
+              <div><h3 id="evap-editar-caja-titulo" className="font-black text-slate-900 text-lg md:text-xl">Editando Caja #{cajaIndexEditandoModal + 1}</h3><p className="text-xs text-slate-400 font-medium">Ajusta los parámetros técnicos y conteo de defectos para esta caja</p></div>
+              <button type="button" aria-label="Cerrar editor de caja" onClick={() => setCajaIndexEditandoModal(null)} className="shrink-0 p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"><X className="w-5 h-5" /></button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-200/80">
-              <div><label className="text-xs font-bold text-slate-700 block mb-1">Muestra (frutos)</label><input type="number" value={cajaEditandoModal.frutos ?? ''} onChange={(e) => handleCajaCampoModalChange('frutos', e.target.value)} className="w-full h-10 text-center font-bold text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
-              <div><label className="text-xs font-bold text-slate-700 block mb-1">Calibre</label><select value={cajaEditandoModal.calibre ?? ''} onChange={(e) => handleCajaCampoModalChange('calibre', e.target.value)} className="w-full h-10 text-center font-bold text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select></div>
-              <div><label className="text-xs font-bold text-slate-700 block mb-1">Temp pulpa (°C)</label><input type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5" value={cajaEditandoModal.tempPulpa ?? ''} onChange={(e) => handleCajaCampoModalChange('tempPulpa', e.target.value)} className="w-full h-10 rounded-xl border border-slate-300 bg-white px-3 text-center text-sm font-bold outline-none focus:border-[#E96008]" /></div>
-              <div><label className="text-xs font-bold text-slate-700 block mb-1">Color Embalaje</label><select value={cajaEditandoModal.color ?? ''} onChange={(e) => handleCajaCampoModalChange('color', e.target.value)} className="w-full h-10 text-center font-bold text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select></div>
-              <div><label className="text-xs font-bold text-slate-700 block mb-1">° Brix (Sólidos)</label><input type="number" step="0.1" value={cajaEditandoModal.brix ?? ''} onChange={(e) => handleCajaCampoModalChange('brix', e.target.value)} className="w-full h-10 text-center font-bold text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
+            <div data-evap-editor-scroll="true" tabIndex={0} aria-label="Parámetros y defectos de la caja" className="flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar pr-1 focus:outline-none" style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}>
+              <div className="flex flex-col gap-4 md:gap-5 pb-1">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 md:gap-4 bg-slate-50 p-3 md:p-4 rounded-2xl border border-slate-200/80">
+              <div><label className="text-xs font-bold text-slate-700 block mb-1">Muestra (frutos)</label><input type="number" value={cajaEditandoModal.frutos ?? ''} onChange={(e) => handleCajaCampoModalChange('frutos', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
+              <div><label className="text-xs font-bold text-slate-700 block mb-1">Calibre</label><select value={cajaEditandoModal.calibre ?? ''} onChange={(e) => handleCajaCampoModalChange('calibre', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select></div>
+              <div><label className="text-xs font-bold text-slate-700 block mb-1">Temp pulpa (°C)</label><input type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5" value={cajaEditandoModal.tempPulpa ?? ''} onChange={(e) => handleCajaCampoModalChange('tempPulpa', e.target.value)} className="w-full h-10 rounded-xl border border-slate-300 bg-white px-3 text-center text-[16px] md:text-sm font-bold outline-none focus:border-[#E96008]" /></div>
+              <div><label className="text-xs font-bold text-slate-700 block mb-1">Color Embalaje</label><select value={cajaEditandoModal.color ?? ''} onChange={(e) => handleCajaCampoModalChange('color', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select></div>
+              <div className="col-span-2 lg:col-span-1"><label className="text-xs font-bold text-slate-700 block mb-1">° Brix (Sólidos)</label><input type="number" step="0.1" value={cajaEditandoModal.brix ?? ''} onChange={(e) => handleCajaCampoModalChange('brix', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
             </div>
             <div className="flex border-b border-slate-200">
               <button type="button" onClick={() => setTabDefectosModal('calidad')} className={`flex-1 py-3 font-extrabold text-xs md:text-sm border-b-2 transition-all ${tabDefectosModal === 'calidad' ? 'border-[#E96008] text-[#E96008] bg-orange-50/50 rounded-t-xl' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>Defectos de Calidad</button>
               <button type="button" onClick={() => setTabDefectosModal('condicion')} className={`flex-1 py-3 font-extrabold text-xs md:text-sm border-b-2 transition-all ${tabDefectosModal === 'condicion' ? 'border-red-600 text-red-600 bg-red-50/50 rounded-t-xl' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>Defectos de Condición</button>
             </div>
             {tabDefectosModal === 'calidad' && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3 md:max-h-[300px] md:overflow-y-auto md:pr-2 custom-scrollbar">
                 {nombresCalidadEdicion.map(def => {
                   const cant = cajaEditandoModal.defCalidad?.[def] ?? 0;
                   return (
-                    <div key={def} className="flex items-center justify-between p-1.5 border-b border-slate-100">
-                      <span className="text-xs font-medium text-slate-700 truncate flex-1">{def}</span>
-                      <input type="number" value={cant === 0 ? '' : cant} onChange={(e) => handleDefectoModalChange('defCalidad', def, e.target.value)} className="w-16 h-9 border border-slate-300 rounded-lg text-center font-bold text-sm bg-white outline-none focus:border-[#E96008]" />
+                    <div key={def} className="flex items-center justify-between gap-2 p-1.5 border-b border-slate-100">
+                      <span className="text-xs font-medium text-slate-700 min-w-0 break-words flex-1">{def}</span>
+                      <input type="number" value={cant === 0 ? '' : cant} onChange={(e) => handleDefectoModalChange('defCalidad', def, e.target.value)} className="shrink-0 w-16 h-9 border border-slate-300 rounded-lg text-center font-bold text-[16px] md:text-sm bg-white outline-none focus:border-[#E96008]" />
                     </div>
                   );
                 })}
               </div>
             )}
             {tabDefectosModal === 'condicion' && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3 max-h-[300px] overflow-y-auto pr-2 custom-scrollbar">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3 md:max-h-[300px] md:overflow-y-auto md:pr-2 custom-scrollbar">
                 {nombresCondicionEdicion.map(def => {
                   const cant = cajaEditandoModal.defCondicion?.[def] ?? 0;
                   return (
-                    <div key={def} className="flex items-center justify-between p-1.5 border-b border-slate-100">
-                      <span className="text-xs font-medium text-slate-700 truncate flex-1">{def}</span>
-                      <input type="number" value={cant === 0 ? '' : cant} onChange={(e) => handleDefectoModalChange('defCondicion', def, e.target.value)} className="w-16 h-9 border border-slate-300 rounded-lg text-center font-bold text-sm bg-white outline-none focus:border-red-500" />
+                    <div key={def} className="flex items-center justify-between gap-2 p-1.5 border-b border-slate-100">
+                      <span className="text-xs font-medium text-slate-700 min-w-0 break-words flex-1">{def}</span>
+                      <input type="number" value={cant === 0 ? '' : cant} onChange={(e) => handleDefectoModalChange('defCondicion', def, e.target.value)} className="shrink-0 w-16 h-9 border border-slate-300 rounded-lg text-center font-bold text-[16px] md:text-sm bg-white outline-none focus:border-red-500" />
                     </div>
                   );
                 })}
               </div>
             )}
-            <div className="flex justify-end pt-3 border-t border-slate-100">
-              <button onClick={() => setCajaIndexEditandoModal(null)} className="px-6 py-2.5 bg-[#E96008] hover:bg-[#c74c04] text-white font-bold rounded-xl text-xs shadow-md transition-colors flex items-center gap-2">
+              </div>
+            </div>
+            <div className="flex shrink-0 justify-end pt-3 border-t border-slate-100">
+              <button type="button" onClick={() => setCajaIndexEditandoModal(null)} className="w-full sm:w-auto justify-center min-h-[44px] px-4 sm:px-6 py-2.5 bg-[#E96008] hover:bg-[#c74c04] text-white font-bold rounded-xl text-xs shadow-md transition-colors flex items-center gap-2">
                 <Check className="w-4 h-4" /> Listo (Aplicar Cambios)
               </button>
             </div>
           </div>
-        </div>
+        </div>, document.body
       )}
     </div>
   );

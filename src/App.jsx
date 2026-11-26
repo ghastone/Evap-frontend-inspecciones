@@ -632,6 +632,25 @@ export default function App() {
             usuarioNombre={user.username}
             puedeEditar={puedeEditarInformes}
             puedeEliminar={puedeEliminarProcesos}
+            puedeRetomar={puedeCrearProceso && puedeVerHistorial}
+            usuarioActual={user}
+            onRetomarProceso={(datosGenerales) => {
+              // Reapertura confirmada por el backend: descartar solo los borradores
+              // anteriores de este mismo proceso, nunca las cajas ya guardadas.
+              const id = datosGenerales.procesoIdBD;
+              const numero = datosGenerales.numProceso;
+              try {
+                localStorage.removeItem(`draft_inspeccion_colab_${id}`);
+                localStorage.removeItem(`draft_inspeccion_${numero}`);
+                localStorage.removeItem(`evap_collab_client_${numero}`);
+                localStorage.setItem(`evap_collab_client_${numero}`, datosGenerales.clientIdColaborativo);
+                localStorage.removeItem('inspeccionActiva');
+              } catch (error) { console.warn('[EVAP] No se pudo limpiar el borrador anterior:', error); }
+              setShowDrawer(false);
+              setIsCollapsed(false);
+              setDatosProcesoActivo(datosGenerales);
+              setCurrentView('inspeccion');
+            }}
           />
         )}
         {currentView === 'digitacion-temperatura' && puedeDigitacion && (
