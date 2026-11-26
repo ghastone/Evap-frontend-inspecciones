@@ -1,9 +1,8 @@
-// EVAP v67 - GRAFICO BRIX PARA PDF, SIN ALTERAR LA VISTA PREVIA
+// EVAP v68 - GRAFICO BRIX HTML ESTABLE EN VISTA PREVIA Y PDF
 // EVAP v44 - OBSERVACIONES COHERENTES CON EL ESTADO Y LAS SUMATORIAS
 // Conserva los parámetros vigentes de v42 y el PDF móvil de v43.
 import React, { useEffect, useState } from 'react';
 
-import { BarChart, Bar, XAxis, CartesianGrid, ResponsiveContainer } from 'recharts';
 import { API_URL } from '../../config/api.js';
 
 const STOPWORDS_OBS=new Set(['de','del','la','las','el','los','un','una','unos','unas','en','con','por','para','y','o','a','al','se','que','muy','caja','cajas','fruta','presenta','presentan','observa','observan','aprecia','aprecian','detecta','detectan']);
@@ -227,9 +226,52 @@ const FotoInforme = ({ titulo, src, posicion = '50% 50%', zoom = 1 }) => (
   </div>
 );
 
+// Gráfico compartido por vista previa y PDF. No depende de Recharts, de
+// ResizeObserver, de canvas auxiliar, de animaciones ni de medir un nodo oculto.
+// Las posiciones son fijas dentro del informe de 816 x 1056 px. El 100 %
+// ocupa 34 px de los 50 px del área de trazado: quedan 16 px para la etiqueta.
+const GraficoSolidosSolubles = ({ datos }) => {
+  const ALTO_TRAZADO = 50;
+  const ALTO_BARRA = 34;
+  const series = [
+    { nombre: 'Light', color: '#fca5a5' },
+    { nombre: 'Dark', color: '#650a0a' }
+  ];
+  return (
+    <div data-informe-brix-html="true" role="img"
+      aria-label={datos.map(fila => `${fila.name}: Light ${Number(fila.Light || 0).toFixed(0)}%, Dark ${Number(fila.Dark || 0).toFixed(0)}%`).join('; ')}
+      style={{ position: 'relative', width: '100%', height: 64, flex: '0 0 64px', boxSizing: 'border-box' }}>
+      {datos.map((fila, indice) => (
+        <div key={fila.name} data-brix-rango={fila.name}
+          style={{ position: 'absolute', left: `${indice * 25}%`, width: '25%', top: 0, height: 64 }}>
+          <div style={{ position: 'relative', height: ALTO_TRAZADO }}>
+            {series.map((serie, j) => {
+              const original = Number(fila[serie.nombre]);
+              const valor = Number.isFinite(original) ? Math.min(100, Math.max(0, original)) : 0;
+              const altura = ALTO_BARRA * valor / 100;
+              if (valor === 0) return null;
+              return (
+                <div key={serie.nombre} data-brix-serie={serie.nombre}
+                  style={{ position: 'absolute', left: `${j * 50}%`, width: '50%', height: ALTO_TRAZADO, bottom: 0 }}>
+                  <span data-brix-valor={valor}
+                    style={{ position: 'absolute', left: 0, right: 0, bottom: altura + 3, fontSize: 10, lineHeight: '12px', fontWeight: 700, color: '#0f172a', textAlign: 'center', whiteSpace: 'nowrap' }}>
+                    {valor.toFixed(0)}%
+                  </span>
+                  <div data-brix-barra="true" style={{ position: 'absolute', left: '50%', marginLeft: -8, bottom: 0, width: 16, height: altura, backgroundColor: serie.color, borderRadius: '2px 2px 0 0' }} />
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 10, lineHeight: '14px', height: 14, fontWeight: 500, textAlign: 'center', color: '#64748b', whiteSpace: 'nowrap' }}>{fila.name}</div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
 // ================= PLANTILLA PRINCIPAL =================
 
-const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, usarParametrosVigentes = false, modoPdf = false }, ref) => {
+const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, usarParametrosVigentes = false }, ref) => {
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
   const snapshot = datos?.parametrosSnapshot || datos?.parametros_snapshot || null;
   const tieneSnapshot = !!(snapshot?.calidad?.length || snapshot?.condicion?.length);
@@ -745,41 +787,11 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
       <div className="flex gap-3 shrink-0 mt-auto">
 
-        <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex-[1] shadow-sm flex flex-col h-[140px]">
+        <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex-[1] shadow-sm flex flex-col h-[140px] min-w-0">
 
           <TituloModulo numero="5" titulo="Distribución de sólidos solubles (°Brix)" width="w-[240px]" />
 
-          {/* En PDF el historial genera un PNG local de estas mismas cuatro
-              distribuciones. La vista previa conserva el Recharts original. */}
-          <div className="flex-1 w-full min-h-[60px]" data-informe-brix-pdf={modoPdf ? JSON.stringify(brixDataArr) : undefined}>
-
-            {!modoPdf && <ResponsiveContainer width="100%" height="100%">
-
-              {/* padding: 12px distribuye las etiquetas más cerca del borde, y left: -35 elimina el desfase del Eje Y */}
-
-              <BarChart data={brixDataArr} margin={{ top: 15, right: 5, left: -35, bottom: -5 }}>
-
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-
-                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#64748b', fontFamily: 'Inter, sans-serif', fontWeight: 500 }} tickMargin={5} interval={0} padding={{ left: 12, right: 12 }} />
-
-                <Bar dataKey="Light" fill="#fca5a5" isAnimationActive={false} barSize={16} radius={[2,2,0,0]} 
-
-                  label={{ position: 'top', fill: '#0f172a', fontSize: 10, fontWeight: 700, fontFamily: 'Inter, sans-serif', formatter: (val) => val > 0 ? `${parseFloat(val).toFixed(0)}%` : '' }} 
-
-                />
-
-                <Bar dataKey="Dark" fill="#650a0a" isAnimationActive={false} barSize={16} radius={[2,2,0,0]} 
-
-                  label={{ position: 'top', fill: '#0f172a', fontSize: 10, fontWeight: 700, fontFamily: 'Inter, sans-serif', formatter: (val) => val > 0 ? `${parseFloat(val).toFixed(0)}%` : '' }} 
-
-                />
-
-              </BarChart>
-
-            </ResponsiveContainer>}
-
-          </div>
+          <GraficoSolidosSolubles datos={brixDataArr} />
 
           <div className="flex justify-center gap-4 mt-0.5 text-[10px] text-slate-500 shrink-0 font-bold">
 
@@ -791,7 +803,7 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
         </div>
 
-        <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex-[1.2] shadow-sm flex flex-col h-[140px]">
+        <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex-[1.2] shadow-sm flex flex-col h-[140px] min-w-0">
 
           <TituloModulo numero="6" titulo="Observaciones" width="w-[100px]" />
 
