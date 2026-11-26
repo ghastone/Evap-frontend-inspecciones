@@ -1,11 +1,126 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, ResponsiveContainer, Tooltip,
   BarChart, Bar, ReferenceLine
 } from 'recharts';
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight, Menu, X, RefreshCw } from 'lucide-react';
-import { API_URL } from '../../config/api.js';
 // === HOOK PERSONALIZADO: CONTEO ANIMADO DE NÚMEROS (TICKER) ===
+// Categoría comercial de proceso: NO es la calificación A1/A2/A3.
+// Los procesos anteriores a esta función se consideran CAT-1.
+const CATEGORIAS_PROCESO = ['CAT-1', 'CAT 1,5', 'COMERCIAL'];
+const categoriaComercial = proceso => String(proceso?.categoria || 'CAT-1').trim().toUpperCase();
+// El filtro comercial admite una, dos o las tres categorías sin modificar la calificación.
+const categoriasValidas = seleccion => {
+  const elegidas = Array.isArray(seleccion) ? seleccion : [];
+  const validas = CATEGORIAS_PROCESO.filter(categoria => elegidas.includes(categoria));
+  return validas.length ? validas : ['CAT-1'];
+};
+const coincideCategoriaComercial = (proceso, categoriasSeleccionadas) =>
+  categoriasSeleccionadas.includes(categoriaComercial(proceso));
+
+// Selector independiente y reutilizable en cada dashboard (sin nuevos archivos/imports).
+function FiltroCategoriasProceso({ seleccionadas, onChange, compacto = false }) {
+  const [abierto, setAbierto] = useState(false);
+  const contenedorRef = useRef(null);
+
+  useEffect(() => {
+    if (!abierto) return;
+    const cerrarFuera = evento => {
+      if (!contenedorRef.current?.contains(evento.target)) setAbierto(false);
+    };
+    const cerrarEscape = evento => {
+      if (evento.key === 'Escape') setAbierto(false);
+    };
+    document.addEventListener('pointerdown', cerrarFuera);
+    document.addEventListener('keydown', cerrarEscape);
+    return () => {
+      document.removeEventListener('pointerdown', cerrarFuera);
+      document.removeEventListener('keydown', cerrarEscape);
+    };
+  }, [abierto]);
+
+  const alternar = categoria => {
+    const nuevas = seleccionadas.includes(categoria)
+      ? seleccionadas.filter(valor => valor !== categoria)
+      : [...seleccionadas, categoria];
+    // Nunca dejar el tablero sin categorías seleccionadas.
+    if (!nuevas.length) return;
+    onChange(categoriasValidas(nuevas));
+  };
+  const descripcion = seleccionadas.length === CATEGORIAS_PROCESO.length
+    ? 'Todas las categorías'
+    : seleccionadas.join(' + ');
+
+  return (
+    <div
+      ref={contenedorRef}
+      className={`relative flex flex-col gap-1 ${compacto ? 'w-full sm:w-[185px]' : 'w-full md:w-[215px] md:ml-auto'}`}
+    >
+      <span className="text-[10px] font-bold text-[#64748b] uppercase tracking-wider">
+        Categoría del proceso
+      </span>
+      <button
+        type="button"
+        aria-label={`Filtrar por categorías del proceso: ${descripcion}`}
+        aria-expanded={abierto}
+        aria-haspopup="true"
+        onClick={() => setAbierto(valor => !valor)}
+        title={descripcion}
+        className={`w-full ${compacto ? 'h-[36px] rounded-lg text-[11px]' : 'h-[42px] rounded-xl text-[13px]'} flex items-center gap-2 justify-between border border-slate-200 bg-white px-3 font-bold text-[#0f172a] shadow-sm outline-none focus:border-[#EA580C] focus:ring-2 focus:ring-orange-100`}
+      >
+        <span className="min-w-0 truncate text-left">{descripcion}</span>
+        <ChevronDown className={`w-4 h-4 shrink-0 text-slate-500 transition-transform ${abierto ? 'rotate-180' : ''}`} />
+      </button>
+      {abierto && (
+        <div
+          role="group"
+          aria-label="Seleccionar una o varias categorías de proceso"
+          className="absolute top-full left-0 z-[100] mt-2 w-[252px] max-w-[90vw] rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl"
+        >
+          <p className="mb-2 px-1 text-[11px] text-slate-500">
+            Selecciona una o varias categorías
+          </p>
+          {CATEGORIAS_PROCESO.map(categoria => {
+            const marcada = seleccionadas.includes(categoria);
+            const ultima = marcada && seleccionadas.length === 1;
+            return (
+              <label
+                key={categoria}
+                className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12px] font-semibold transition-colors ${marcada ? 'bg-orange-50 text-slate-900' : 'text-slate-700 hover:bg-slate-50'} ${ultima ? 'cursor-default' : 'cursor-pointer'}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={marcada}
+                  disabled={ultima}
+                  onChange={() => alternar(categoria)}
+                  className="h-4 w-4 rounded border-slate-300 accent-[#EA580C]"
+                />
+                {categoria}
+              </label>
+            );
+          })}
+          <div className="mt-2 flex gap-2 border-t border-slate-100 pt-2">
+            <button
+              type="button"
+              onClick={() => { onChange([...CATEGORIAS_PROCESO]); setAbierto(false); }}
+              className="flex-1 rounded-lg bg-[#FFF7ED] px-2 py-2 text-[11px] font-bold text-[#C2410C] hover:bg-orange-100"
+            >
+              Todas
+            </button>
+            <button
+              type="button"
+              onClick={() => { onChange(['CAT-1']); setAbierto(false); }}
+              className="flex-1 rounded-lg bg-slate-100 px-2 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+            >
+              Solo CAT-1
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const useCountUp = (endValue, duration = 1000, decimals = 0) => {
   const [count, setCount] = useState(0);
   useEffect(() => {
@@ -44,34 +159,9 @@ const getHoyStr = () => {
 };
 const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
-// Identidad de planta; las direcciones de consulta solo se obtienen de API_URL.
-const PLANTAS_RESUMEN = Object.freeze({ MAQ: 'Maquehua', ROS: 'Rosario' });
-const PLANTA_POR_HOST = Object.freeze({
-  'evap.maq.goldanda.cl': 'MAQ',
-  '192.168.0.10': 'MAQ',
-  'evap.ros.goldanda.cl': 'ROS',
-  '192.168.10.10': 'ROS'
-});
-const validarPlantaResumen = datos => {
-  const plantaId = String(datos?.plantaId || '').trim().toUpperCase();
-  if (!Object.prototype.hasOwnProperty.call(PLANTAS_RESUMEN, plantaId)) {
-    throw new Error('El backend no informó una planta válida (MAQ o ROS). Revisa /api/planta.');
-  }
-  const plantaNombre = PLANTAS_RESUMEN[plantaId];
-  const nombreRecibido = String(datos?.plantaNombre || '').trim();
-  if (nombreRecibido && nombreRecibido.toLowerCase() !== plantaNombre.toLowerCase()) {
-    throw new Error('El identificador y el nombre de planta no coinciden. Revisa /api/planta.');
-  }
-  for (const valor of [window.location.hostname, new URL(API_URL).hostname]) {
-    const host = String(valor || '').toLowerCase().replace(/\.$/, '');
-    const esperada = Object.prototype.hasOwnProperty.call(PLANTA_POR_HOST, host) ? PLANTA_POR_HOST[host] : null;
-    if (esperada && esperada !== plantaId) {
-      throw new Error(`Esta dirección corresponde a ${PLANTAS_RESUMEN[esperada]}, pero el backend informa ${plantaNombre}. Revisa el proxy y PLANTA_ID.`);
-    }
-  }
-  // En localhost se usa la identidad declarada por el backend, sin suponer una planta.
-  return { plantaId, plantaNombre };
-};
+const API_URL = window.location.hostname.includes('goldanda.cl')
+  ? 'https://evap.maq.goldanda.cl'
+  : `http://${window.location.hostname || 'localhost'}:3001`;
 const numeroParametro = valor => {
   const n = Number(String(valor ?? '').replace(',', '.'));
   return Number.isFinite(n) ? n : null;
@@ -249,16 +339,32 @@ const renderCustomBarLabel = props => {
 };
 export default function DashboardResumenDiario({ onClose, onAbrirMenu }) {
   const [allInspecciones, setAllInspecciones] = useState([]);
-  const [fechasConProcesos, setFechasConProcesos] = useState([]);
+  const [categoriaProceso, setCategoriaProceso] = useState(['CAT-1']);
   const [fechaSeleccionada, setFechaSeleccionada] = useState(getHoyStr());
+  const fechasConProcesos = useMemo(() => [...new Set(allInspecciones
+    .filter(p => coincideCategoriaComercial(p, categoriaProceso))
+    .map(fechaProceso).filter(Boolean))], [allInspecciones, categoriaProceso]);
+  const cambiarCategoriaProceso = nuevaSeleccion => {
+    setCategoriaProceso(categoriasValidas(nuevaSeleccion));
+    setCalendarOpen(false);
+  };
+  // Al combinar categorías, el calendario reúne fechas de TODOS los grupos elegidos.
+  // Si la fecha visible no tiene procesos, mostrar la fecha más reciente disponible.
+  useEffect(() => {
+    if (!fechasConProcesos.length) return;
+    setFechaSeleccionada(fechaActual => {
+      if (fechasConProcesos.includes(fechaActual)) return fechaActual;
+      const ordenadas = [...fechasConProcesos].sort((a, b) =>
+        a.split('-').reverse().join('-').localeCompare(b.split('-').reverse().join('-'))
+      );
+      return ordenadas[ordenadas.length - 1];
+    });
+  }, [fechasConProcesos]);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [svgMounted, setSvgMounted] = useState(false);
   const [donutHover, setDonutHover] = useState(null);
   const [ultimaSincronizacion, setUltimaSincronizacion] = useState('');
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
-  const [planta, setPlanta] = useState(null);
-  const [errorCarga, setErrorCarga] = useState('');
-  const [intentoCarga, setIntentoCarga] = useState(0);
   // REFERENCIAS PARA EL SCROLL INFINITO
   const scrollRef = useRef(null);
   const tbodyRef = useRef(null);
@@ -287,66 +393,33 @@ export default function DashboardResumenDiario({ onClose, onAbrirMenu }) {
     setSvgMounted(true);
   }, []);
   useEffect(() => {
-    let activo = true;
-    let tiempoAgotado = false;
-    const controller = new AbortController();
-    const temporizador = setTimeout(() => {
-      tiempoAgotado = true;
-      controller.abort();
-    }, 15000);
-    const opciones = { method: 'GET', cache: 'no-store', redirect: 'error', signal: controller.signal };
     const cargarDatos = async () => {
-      setErrorCarga('');
-      setPlanta(null);
       try {
-        // Confirmar la planta antes de consultar inspecciones y parámetros.
-        const resPlanta = await fetch(`${API_URL}/api/planta`, opciones);
-        if (!resPlanta.ok) throw new Error(`No se pudo identificar la planta (HTTP ${resPlanta.status}). Comprueba que el backend tenga /api/planta.`);
-        const plantaVerificada = validarPlantaResumen(await resPlanta.json());
-        if (!activo) return;
-        if (controller.signal.aborted) throw new Error('Consulta cancelada.');
-        setPlanta(plantaVerificada);
         const [resInspecciones, resParametros] = await Promise.all([
-          fetch(`${API_URL}/api/inspecciones`, opciones),
-          fetch(`${API_URL}/api/parametros`, opciones)
+          fetch(`${API_URL}/api/inspecciones`),
+          fetch(`${API_URL}/api/parametros`)
         ]);
-        if (!resInspecciones.ok) throw new Error(`No se pudieron cargar las inspecciones (HTTP ${resInspecciones.status}).`);
         const data = await resInspecciones.json();
-        if (!Array.isArray(data)) throw new Error('El backend no devolvió una lista de inspecciones válida.');
         const parametros = resParametros.ok ? await resParametros.json() : { calidad: [], condicion: [] };
-        if (!activo) return;
-        if (controller.signal.aborted) throw new Error('Consulta cancelada.');
         setParametrosActuales({
           calidad: Array.isArray(parametros.calidad) ? parametros.calidad : [],
           condicion: Array.isArray(parametros.condicion) ? parametros.condicion : []
         });
-        setAllInspecciones(data);
-        setUltimaSincronizacion(new Date().toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }));
-        const arrFechas = [...new Set(data.map(fechaProceso).filter(Boolean))];
-        setFechasConProcesos(arrFechas);
-        if (!arrFechas.includes(getHoyStr()) && arrFechas.length) setFechaSeleccionada(arrFechas[arrFechas.length - 1]);
+        if (Array.isArray(data)) {
+          // Conservar TODOS los procesos para poder alternar categorías sin recargar.
+          setAllInspecciones(data);
+          setUltimaSincronizacion(new Date().toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }));
+        }
       } catch (err) {
-        if (!activo) return;
-        const mensaje = tiempoAgotado
-          ? 'El servidor no respondió a tiempo. Revisa la conexión e intenta nuevamente.'
-          : err instanceof SyntaxError
-            ? 'El servidor no devolvió JSON válido. Revisa el backend y el proxy /api.'
-            : err instanceof TypeError
-              ? 'No se pudo cargar el resumen diario. Revisa la conexión y la respuesta del backend.'
-              : err.message || 'No se pudo cargar el resumen diario.';
-        setErrorCarga(mensaje);
         console.error('Error al cargar resumen diario:', err);
-        controller.abort();
-      } finally {
-        clearTimeout(temporizador);
       }
     };
     cargarDatos();
-    return () => { activo = false; clearTimeout(temporizador); controller.abort(); };
-  }, [intentoCarga]);
+  }, []);
   useEffect(() => {
     if (!allInspecciones.length) return;
-    const procesosDelDia = allInspecciones.filter(p => fechaProceso(p) === fechaSeleccionada);
+    const procesosDelDia = allInspecciones.filter(p =>
+      coincideCategoriaComercial(p, categoriaProceso) && fechaProceso(p) === fechaSeleccionada);
     const totalProc = procesosDelDia.length;
     if (!totalProc) {
       setKpis({ procesos: 0, exportable: 0, notaPredominante: '-', categoriaPredominante: '-', calidad: 0, condicion: 0 });
@@ -442,7 +515,7 @@ export default function DashboardResumenDiario({ onClose, onAbrirMenu }) {
       Dark: totalDark ? (brixCount[rango].Dark / totalDark) * 100 : 0
     })));
     setChartData(evolucion.sort((a, b) => a.orden - b.orden).map(({ orden, ...item }) => item));
-  }, [fechaSeleccionada, allInspecciones, parametrosActuales]);
+  }, [fechaSeleccionada, categoriaProceso, allInspecciones, parametrosActuales]);
   // ================= EFECTO AUTO-SCROLL (INFINITO CONTINUO PERFECTO) =================
   useEffect(() => {
     const el = scrollRef.current;
@@ -536,14 +609,18 @@ export default function DashboardResumenDiario({ onClose, onAbrirMenu }) {
             <div>
               <h2 className="text-[18px] sm:text-[20px] md:text-[22px] font-black text-[#0f172a] tracking-tight uppercase">Resumen diario de calidad</h2>
               <div className="flex items-center gap-2 mt-1">
-                <p className="text-[14px] md:text-[15px] text-[#64748b] font-medium">{planta ? `Planta ${planta.plantaNombre}` : errorCarga ? 'Planta sin identificar' : 'Verificando planta...'}</p>
+                <p className="text-[14px] md:text-[15px] text-[#64748b] font-medium">Planta Maquehua</p>
                 <span className="text-[#94a3b8] text-sm">•</span>
                 <p className="text-[13px] text-[#64748b] flex items-center gap-1.5 bg-[#f1f5f9] px-2 py-0.5 rounded-md border border-[#e2e8f0]">
                   <RefreshCw className="w-3.5 h-3.5 text-[#94a3b8]" />
-                  Última sincronización: <span className="font-bold text-[#0f172a]">{ultimaSincronizacion || (errorCarga ? 'Sin sincronizar' : 'Cargando...')}</span>
+                  Última sincronización: <span className="font-bold text-[#0f172a]">{ultimaSincronizacion || 'Cargando...'}</span>
                 </p>
               </div>
             </div>
+            <FiltroCategoriasProceso
+              seleccionadas={categoriaProceso}
+              onChange={cambiarCategoriaProceso}
+            />
             <div className="relative mt-0 w-full md:w-auto">
               <button
                 onClick={() => setCalendarOpen(!calendarOpen)}
@@ -568,40 +645,34 @@ export default function DashboardResumenDiario({ onClose, onAbrirMenu }) {
               )}
             </div>
           </div>
-          {errorCarga && (
-            <div role="alert" className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-red-700">
-              <p className="text-sm font-semibold">{errorCarga}</p>
-              <button type="button" onClick={() => setIntentoCarga(v => v + 1)} className="shrink-0 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-bold hover:bg-red-100">Reintentar</button>
-            </div>
-          )}
-          {/* ================= SECCIÓN 1: KPIs ================= */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 lg:gap-4 relative z-10 mt-2">
-            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
-              <p className="text-[11px] font-semibold text-[#475569] text-left w-full uppercase tracking-wider absolute top-2 left-4">PROCESOS INSPECCIONADOS</p>
-              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#0f172a] leading-none mt-4">
+          {/* ================= SECCIÓN 1: KPIs (v46: móvil en dos columnas) ================= */}
+          <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3 lg:gap-4 relative z-10 mt-2">
+            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-2 sm:px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
+              <p className="text-[9px] sm:text-[11px] leading-[12px] sm:leading-[inherit] font-semibold text-[#475569] text-center sm:text-left w-full uppercase tracking-normal sm:tracking-wider px-2 sm:px-0 absolute top-2 left-0 sm:left-4">PROCESOS INSPECCIONADOS</p>
+              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#0f172a] leading-none mt-5 sm:mt-4">
                 {procesosAnim.formatted}
               </p>
             </div>
-            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
-              <p className="text-[11px] font-semibold text-[#475569] text-left w-full uppercase tracking-wider absolute top-2 left-4">NOTA PREDOMINANTE</p>
-              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#0f172a] leading-none mt-4 animate-fade-in">
+            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-2 sm:px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
+              <p className="text-[9px] sm:text-[11px] leading-[12px] sm:leading-[inherit] font-semibold text-[#475569] text-center sm:text-left w-full uppercase tracking-normal sm:tracking-wider px-2 sm:px-0 absolute top-2 left-0 sm:left-4">NOTA PREDOMINANTE</p>
+              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#0f172a] leading-none mt-5 sm:mt-4 animate-fade-in">
                 {kpis.notaPredominante}
               </p>
             </div>
-            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
-              <p className="text-[11px] font-semibold text-[#475569] text-left w-full uppercase tracking-wider absolute top-2 left-4">DEFECTOS CALIDAD (PROMEDIO)</p>
+            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-2 sm:px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
+              <p className="text-[9px] sm:text-[11px] leading-[12px] sm:leading-[inherit] font-semibold text-[#475569] text-center sm:text-left w-full uppercase tracking-normal sm:tracking-wider px-2 sm:px-0 absolute top-2 left-0 sm:left-4">DEFECTOS CALIDAD (PROMEDIO)</p>
               {/* Aplicado el color amarillo dorado más oscuro (#eab308) */}
-              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#eab308] leading-none mt-4">
+              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#eab308] leading-none mt-5 sm:mt-4">
                 {calidadAnim.formatted}%
               </p>
             </div>
-            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
-              <p className="text-[11px] font-semibold text-[#475569] text-left w-full uppercase tracking-wider absolute top-2 left-4">DEFECTOS CONDICIÓN (PROMEDIO)</p>
-              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#e11d48] leading-none mt-4">
+            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-2 sm:px-4 py-2 flex flex-col items-center justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
+              <p className="text-[9px] sm:text-[11px] leading-[12px] sm:leading-[inherit] font-semibold text-[#475569] text-center sm:text-left w-full uppercase tracking-normal sm:tracking-wider px-2 sm:px-0 absolute top-2 left-0 sm:left-4">DEFECTOS CONDICIÓN (PROMEDIO)</p>
+              <p className="text-[28px] sm:text-[31px] lg:text-[33px] xl:text-[35px] font-black text-[#e11d48] leading-none mt-5 sm:mt-4">
                 {condicionAnim.formatted}%
               </p>
             </div>
-            <div className="kpi-card bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-5 py-2 flex flex-col justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
+            <div className="kpi-card col-span-2 sm:col-span-1 bg-[#ffffff] border border-[#f1f5f9] rounded-2xl px-5 py-2 flex flex-col justify-center min-h-[82px] xl:min-h-[68px] relative shadow-sm">
               <p className="text-[11px] font-semibold text-[#475569] text-left w-full uppercase tracking-wider absolute top-2 left-5">
                 NIVEL EXPORTABLE GENERAL
               </p>

@@ -1,14 +1,24 @@
-import React, { useState, useEffect, useRef } from 'react';
+// EVAP v45 - VISOR TÁCTIL SIN BARRA DE ZOOM Y PDF OPTIMIZADO CON LA MISMA CALIDAD
+// Conserva la calificación con parámetros vigentes de EVAP v42.
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Search, Filter, MoreVertical, Edit3, Trash2,
-  ChevronLeft, ChevronRight, ArrowLeft, Save, AlertTriangle, Plus, X, Check, Download, Eye, RefreshCw, Loader2, Menu
+  ChevronLeft, ChevronRight, ArrowLeft, Save, AlertTriangle, Plus, X, Check, Download, Eye, RefreshCw, Loader2, Menu,
+  Share2, ExternalLink
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import html2canvas from 'html2canvas-pro';
-import PlantillaInforme from './PlantillaInforme';
+import PlantillaInforme, { parametrosCalificacionCompletos } from './PlantillaInforme';
 import FotografiasProceso from '../inspeccion/FotografiasProceso';
 import { API_URL } from '../../config/api.js';
+
+// Clasificación comercial del proceso, independiente de la calificación A1/A2/A3.
+const CATEGORIAS_PROCESO = ['CAT-1', 'CAT 1,5', 'COMERCIAL'];
+const categoriaNormalizada = valor => {
+  const categoria = String(valor ?? 'CAT-1').trim().toUpperCase();
+  return CATEGORIAS_PROCESO.includes(categoria) ? categoria : 'CAT-1';
+};
 // Evita caracteres reservados en Windows/macOS, sin recurrir a guiones bajos.
 const limpiarNombreArchivo = (valor) => String(valor ?? '')
   .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
@@ -214,10 +224,8 @@ function validarPlantaDatosInforme(datos, planta) {
 }
 async function obtenerParametrosInforme() {
   const parametros = await consultarConfiguracionInforme('/api/parametros');
-  if (!Array.isArray(parametros.calidad) || !Array.isArray(parametros.condicion)
-      || !parametros.calidad.some(p => p?.nombre === SUM_CALIDAD)
-      || !parametros.condicion.some(p => p?.nombre === SUM_CONDICION)) {
-    throw new Error('No hay parametros de calificacion completos para este informe. Revisa las dos sumatorias en Parametros de Calificacion.');
+  if (!parametrosCalificacionCompletos(parametros)) {
+    throw new Error('No se pudieron obtener parámetros de calificación vigentes y completos. Revisa las dos sumatorias y sus límites en Parámetros de Calificación.');
   }
   return { calidad: parametros.calidad, condicion: parametros.condicion };
 }
@@ -246,6 +254,411 @@ const nombreUsuarioCaja = caja => {
   const nombre = String(caja?.usuario || caja?.usuarioNombre || caja?.username || '').trim();
   return nombre && nombre.toLowerCase() !== 'usuario' ? nombre : 'Sin registro';
 };
+
+// Una fotografía fallida ya tiene complete=true. Esperar otro onerror en ese
+// caso bloqueaba la generación para siempre. Cada espera tiene un límite y no
+// sustituye los handlers de la plantilla.
+const esperarImagenInforme = (imagen, timeoutMs = 15000) => new Promise((resolve, reject) => {
+  let temporizador;
+  const limpiar = () => {
+    clearTimeout(temporizador);
+    imagen.removeEventListener('load', finalizar);
+    imagen.removeEventListener('error', fallar);
+  };
+  const fallar = () => {
+    limpiar();
+    if (imagen.dataset?.pdfOpcional === 'true') return resolve();
+    reject(new Error(`No se pudo cargar ${imagen.alt || 'una fotografía del informe'}. Revisa la conexión y vuelve a preparar el PDF.`));
+  };
+  const finalizar = () => {
+    if (!(imagen.naturalWidth > 0)) return fallar();
+    limpiar();
+    resolve();
+  };
+  if (imagen.complete) return finalizar();
+  imagen.addEventListener('load', finalizar, { once: true });
+  imagen.addEventListener('error', fallar, { once: true });
+  temporizador = setTimeout(fallar, timeoutMs);
+  // Cubre la carga que termina entre la comprobación y el registro de listeners.
+  if (imagen.complete) finalizar();
+});
+
+const esperarFuentesInforme = async () => {
+  if (!document.fonts?.ready) return;
+  let temporizador;
+  try {
+    await Promise.race([
+      document.fonts.ready.catch(() => {}),
+      new Promise(resolve => { temporizador = setTimeout(resolve, 4000); }),
+    ]);
+  } finally { clearTimeout(temporizador); }
+};
+
+// Mantiene PNG sin pérdida. La vía binaria evita crear una cadena base64
+// grande para que jsPDF vuelva a convertirla inmediatamente a bytes.
+const convertirCanvasAPngInforme = async canvas => {
+  if (typeof canvas.toBlob === 'function' && typeof Blob !== 'undefined'
+      && typeof Blob.prototype.arrayBuffer === 'function') {
+    const imagen = await new Promise((resolve, reject) => {
+      try {
+        canvas.toBlob(blob => {
+          if (!blob || !blob.size || blob.type !== 'image/png') {
+            reject(new Error('El dispositivo no pudo completar la imagen del informe. Vuelve a intentarlo.'));
+            return;
+          }
+          resolve(blob);
+        }, 'image/png');
+      } catch (error) { reject(error); }
+    });
+    const bytes = new Uint8Array(await imagen.arrayBuffer());
+    if (!bytes.byteLength) throw new Error('La imagen del informe quedó vacía. Vuelve a intentarlo.');
+    return bytes;
+  }
+  // Compatibilidad con navegadores antiguos; tampoco cambia el formato PNG.
+  const imagen = canvas.toDataURL('image/png');
+  if (!imagen || imagen === 'data:,') throw new Error('El dispositivo no pudo completar la captura del informe. Vuelve a intentarlo.');
+  return imagen;
+};
+
+const puedeCompartirArchivoPdf = archivo => {
+  if (!archivo || typeof navigator === 'undefined' || typeof navigator.share !== 'function' ||
+      typeof navigator.canShare !== 'function' || window.isSecureContext === false) return false;
+  try { return navigator.canShare({ files: [archivo] }); } catch (_) { return false; }
+};
+
+// En móviles se evita el canvas de más de 13 millones de píxeles de scale:4.
+// La dimensión de la hoja y el diseño del PDF siguen siendo los mismos.
+const escalaCapturaInforme = () => {
+  const tactil = window.matchMedia?.('(pointer: coarse)')?.matches;
+  const ios = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+  return ios || tactil || window.innerWidth < 768 ? 2 : 3;
+};
+
+// Integrar antes del export default de HistorialProcesosView.
+// Usa React, useState, useEffect, useLayoutEffect, useRef, createPortal,
+// PlantillaInforme y los iconos X y Download que ya utiliza Historial.
+function VisorInformeProceso({ datos, parametros, onCerrar, onPrepararPdf, generandoPdf = false }) {
+  const ANCHO_PAPEL = 816;
+  const ALTO_PAPEL = 1056;
+  const MARGEN_PAPEL = 12;
+  const ZOOM_MAXIMO = 2;
+  const scrollRef = useRef(null);
+  const papelRef = useRef(null);
+  const cerrarRef = useRef(null);
+  const accionCerrarRef = useRef(onCerrar);
+  const [zoom, setZoom] = useState(1);
+  const [medidas, setMedidas] = useState({ ancho: 0, alto: 0 });
+  const zoomRef = useRef(1);
+  const zoomAjustadoRef = useRef(1);
+  const medidasRef = useRef({ ancho: 0, alto: 0 });
+  const mantenerAjusteRef = useRef(true);
+  const puntoPendienteRef = useRef(null);
+  const pellizcoRef = useRef(null);
+  const aplicarZoomRef = useRef(null);
+  accionCerrarRef.current = onCerrar;
+
+  const posicionPapel = (escala, viewport) => {
+    const ancho = ANCHO_PAPEL * escala;
+    const anchoSuperficie = Math.max(viewport.ancho, ancho + MARGEN_PAPEL * 2);
+    return {
+      izquierda: Math.max(MARGEN_PAPEL, (anchoSuperficie - ancho) / 2),
+      arriba: MARGEN_PAPEL,
+      anchoSuperficie,
+      altoSuperficie: Math.max(viewport.alto, ALTO_PAPEL * escala + MARGEN_PAPEL * 2),
+    };
+  };
+
+  const restaurarPunto = (punto, escala) => {
+    const scroll = scrollRef.current;
+    if (!scroll || !punto) return;
+    if (punto.inicio) {
+      scroll.scrollLeft = 0;
+      scroll.scrollTop = 0;
+      return;
+    }
+    const posicion = posicionPapel(escala, medidasRef.current);
+    const izquierda = posicion.izquierda + punto.papelX * escala - punto.visorX;
+    const arriba = posicion.arriba + punto.papelY * escala - punto.visorY;
+    scroll.scrollLeft = Math.max(0, Math.min(izquierda, scroll.scrollWidth - scroll.clientWidth));
+    scroll.scrollTop = Math.max(0, Math.min(arriba, scroll.scrollHeight - scroll.clientHeight));
+  };
+
+  const puntoCentral = () => {
+    const scroll = scrollRef.current;
+    const papel = papelRef.current;
+    if (!scroll || !papel) return { inicio: true };
+    const rectVisor = scroll.getBoundingClientRect();
+    const rectPapel = papel.getBoundingClientRect();
+    const visorX = scroll.clientWidth / 2;
+    const visorY = scroll.clientHeight / 2;
+    return {
+      papelX: Math.max(0, Math.min(ANCHO_PAPEL, (rectVisor.left + visorX - rectPapel.left) / zoomRef.current)),
+      papelY: Math.max(0, Math.min(ALTO_PAPEL, (rectVisor.top + visorY - rectPapel.top) / zoomRef.current)),
+      visorX,
+      visorY,
+    };
+  };
+
+  const aplicarZoom = (valor, punto = puntoCentral(), ajustar = false) => {
+    const nuevo = Math.min(ZOOM_MAXIMO, Math.max(zoomAjustadoRef.current, valor));
+    mantenerAjusteRef.current = ajustar || Math.abs(nuevo - zoomAjustadoRef.current) < 0.001;
+    if (Math.abs(nuevo - zoomRef.current) < 0.0001) {
+      // Un pellizco en el límite de zoom aún puede desplazar el punto anclado.
+      restaurarPunto(punto, nuevo);
+      return;
+    }
+    puntoPendienteRef.current = punto;
+    zoomRef.current = nuevo;
+    setZoom(nuevo);
+  };
+  aplicarZoomRef.current = aplicarZoom;
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const medir = () => {
+      const nuevas = { ancho: scroll.clientWidth, alto: scroll.clientHeight };
+      if (!nuevas.ancho || !nuevas.alto) return;
+      const anteriores = medidasRef.current;
+      if (nuevas.ancho === anteriores.ancho && nuevas.alto === anteriores.alto) return;
+      const inicial = !anteriores.ancho;
+      const cambiaAncho = nuevas.ancho !== anteriores.ancho;
+      const ancla = puntoCentral();
+      medidasRef.current = nuevas;
+      setMedidas(nuevas);
+      zoomAjustadoRef.current = Math.min(1, Math.max(0.1, (nuevas.ancho - MARGEN_PAPEL * 2) / ANCHO_PAPEL));
+      if (inicial || cambiaAncho) {
+        const ajustado = mantenerAjusteRef.current;
+        const nuevo = ajustado
+          ? zoomAjustadoRef.current
+          : Math.min(ZOOM_MAXIMO, Math.max(zoomAjustadoRef.current, zoomRef.current));
+        puntoPendienteRef.current = inicial || ajustado
+          ? { inicio: true }
+          : { ...ancla, visorX: nuevas.ancho / 2, visorY: nuevas.alto / 2 };
+        zoomRef.current = nuevo;
+        setZoom(nuevo);
+      }
+      // Un cambio sólo de alto (barra de Safari) no vuelve al inicio del informe.
+    };
+    medir();
+    const observador = typeof ResizeObserver === 'function' ? new ResizeObserver(medir) : null;
+    observador?.observe(scroll);
+    window.addEventListener('resize', medir);
+    window.addEventListener('orientationchange', medir);
+    return () => {
+      observador?.disconnect();
+      window.removeEventListener('resize', medir);
+      window.removeEventListener('orientationchange', medir);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const punto = puntoPendienteRef.current;
+    puntoPendienteRef.current = null;
+    restaurarPunto(punto, zoom);
+  }, [zoom, medidas.ancho, medidas.alto]);
+
+  useEffect(() => {
+    const papel = papelRef.current;
+    const scroll = scrollRef.current;
+    if (!papel || !scroll) return;
+    const centro = touches => ({
+      x: (touches[0].clientX + touches[1].clientX) / 2,
+      y: (touches[0].clientY + touches[1].clientY) / 2,
+    });
+    const distancia = touches => Math.hypot(
+      touches[0].clientX - touches[1].clientX,
+      touches[0].clientY - touches[1].clientY,
+    );
+    const iniciar = evento => {
+      pellizcoRef.current = null;
+      if (evento.touches.length !== 2 || !evento.cancelable) return;
+      const separacion = distancia(evento.touches);
+      if (!separacion) return;
+      const punto = centro(evento.touches);
+      const rect = papel.getBoundingClientRect();
+      pellizcoRef.current = {
+        distancia: separacion,
+        zoom: zoomRef.current,
+        papelX: (punto.x - rect.left) / zoomRef.current,
+        papelY: (punto.y - rect.top) / zoomRef.current,
+      };
+      evento.preventDefault();
+    };
+    const mover = evento => {
+      if (evento.touches.length !== 2) {
+        pellizcoRef.current = null;
+        return;
+      }
+      const gesto = pellizcoRef.current;
+      if (!gesto || !evento.cancelable) return;
+      evento.preventDefault();
+      const punto = centro(evento.touches);
+      const rectVisor = scroll.getBoundingClientRect();
+      aplicarZoomRef.current(gesto.zoom * distancia(evento.touches) / gesto.distancia, {
+        papelX: gesto.papelX,
+        papelY: gesto.papelY,
+        visorX: punto.x - rectVisor.left,
+        visorY: punto.y - rectVisor.top,
+      });
+    };
+    const terminar = () => { pellizcoRef.current = null; };
+    // Solamente se intercepta el pellizco de dos dedos sobre el papel.
+    // Un dedo y los gestos fuera del papel conservan el comportamiento nativo.
+    papel.addEventListener('touchstart', iniciar, { passive: false });
+    papel.addEventListener('touchmove', mover, { passive: false });
+    papel.addEventListener('touchend', terminar, { passive: true });
+    papel.addEventListener('touchcancel', terminar, { passive: true });
+    return () => {
+      papel.removeEventListener('touchstart', iniciar);
+      papel.removeEventListener('touchmove', mover);
+      papel.removeEventListener('touchend', terminar);
+      papel.removeEventListener('touchcancel', terminar);
+      pellizcoRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const anterior = document.activeElement;
+    cerrarRef.current?.focus({ preventScroll: true });
+    const escapar = evento => {
+      if (evento.key !== 'Escape' || document.querySelector('[data-evap-pdf-dialog]')) return;
+      evento.stopPropagation();
+      accionCerrarRef.current?.();
+    };
+    document.addEventListener('keydown', escapar);
+    return () => {
+      document.removeEventListener('keydown', escapar);
+      if (!document.querySelector('[data-evap-pdf-dialog]') && anterior?.isConnected) {
+        anterior.focus?.({ preventScroll: true });
+      }
+    };
+  }, []);
+
+  const documento = React.useMemo(() => (
+    <PlantillaInforme datos={datos} parametros={parametros} usarParametrosVigentes />
+  ), [datos, parametros]);
+  const posicion = posicionPapel(zoom, medidas);
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div className="evap-visor-capa fixed inset-0 z-[400] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm box-border" onClick={evento => evento.stopPropagation()}>
+      <style>{`
+        .evap-visor-capa {
+          height: 100vh;
+          height: 100dvh;
+          padding-top: env(safe-area-inset-top, 0px);
+          padding-right: env(safe-area-inset-right, 0px);
+          padding-bottom: env(safe-area-inset-bottom, 0px);
+          padding-left: env(safe-area-inset-left, 0px);
+        }
+        @media (min-width: 640px) {
+          .evap-visor-capa {
+            padding-top: max(16px, env(safe-area-inset-top, 0px));
+            padding-right: max(16px, env(safe-area-inset-right, 0px));
+            padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+            padding-left: max(16px, env(safe-area-inset-left, 0px));
+          }
+        }
+      `}</style>
+      <section role="dialog" aria-modal="true" aria-labelledby="evap-visor-titulo" className="flex h-full max-h-full w-full max-w-5xl min-h-0 min-w-0 flex-col overflow-hidden bg-white shadow-2xl sm:rounded-2xl">
+        <header className="shrink-0 border-b border-slate-200 bg-white px-3 py-2.5 sm:px-5 sm:py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 id="evap-visor-titulo" className="text-base font-black leading-6 text-slate-900 sm:text-lg">Vista previa del informe</h2>
+              <p className="text-xs text-slate-500">Proceso N° {datos.numProceso || datos.id || datos._id}</p>
+            </div>
+            <button ref={cerrarRef} type="button" onClick={onCerrar} aria-label="Cerrar vista previa" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-600 hover:bg-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-orange-500">
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="mt-2 flex justify-end">
+            <button type="button" onClick={onPrepararPdf} disabled={generandoPdf || datos.estado === 'En curso'} className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-green-600 px-3 py-2 text-xs font-bold text-white shadow-sm hover:bg-green-700 disabled:opacity-50 sm:w-auto">
+              <Download className="h-4 w-4 shrink-0" /> {generandoPdf ? 'Preparando PDF...' : 'Guardar o compartir PDF'}
+            </button>
+          </div>
+          <p className="mt-2 text-[11px] leading-4 text-slate-500">Desliza con un dedo para recorrer el informe. Usa dos dedos para ampliar o reducir.</p>
+        </header>
+        <div ref={scrollRef} tabIndex={0} aria-label="Documento desplazable horizontal y verticalmente" className="min-h-0 min-w-0 flex-1 overflow-auto bg-slate-200 custom-scrollbar" style={{ WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' }}>
+          <div className="relative" style={{ width: posicion.anchoSuperficie, height: posicion.altoSuperficie }}>
+            <div ref={papelRef} className="absolute overflow-hidden bg-white shadow-xl" style={{ left: posicion.izquierda, top: posicion.arriba, width: ANCHO_PAPEL * zoom, height: ALTO_PAPEL * zoom, touchAction: 'pan-x pan-y' }}>
+              <div className="absolute left-0 top-0 origin-top-left" style={{ width: ANCHO_PAPEL, height: ALTO_PAPEL, transform: `scale(${zoom})` }}>
+                {documento}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
+function DialogoPdfInforme({ documento, onCerrar, onCompartir, onReintentar, onValidarEnlace, compartiendo, mensaje, desactualizado }) {
+  const dialogoRef = useRef(null);
+  const cerrarRef = useRef(null);
+  useEffect(() => {
+    const anterior = document.activeElement;
+    cerrarRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (anterior?.isConnected) anterior.focus?.({ preventScroll: true });
+    };
+  }, []);
+  const teclado = evento => {
+    if (evento.key === 'Escape') {
+      evento.preventDefault();
+      evento.stopPropagation();
+      if (!compartiendo) onCerrar();
+      return;
+    }
+    if (evento.key !== 'Tab') return;
+    const elementos = Array.from(dialogoRef.current?.querySelectorAll('button:not([disabled]), a[href], [tabindex="0"]') || []);
+    if (!elementos.length) return;
+    const primero = elementos[0], ultimo = elementos[elementos.length - 1];
+    if (evento.shiftKey && document.activeElement === primero) { evento.preventDefault(); ultimo.focus(); }
+    else if (!evento.shiftKey && document.activeElement === ultimo) { evento.preventDefault(); primero.focus(); }
+  };
+  const listo = documento.estado === 'listo';
+  return createPortal(
+    <div data-evap-pdf-dialog="true" className="fixed inset-0 z-[450] flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-sm" style={{ height: '100dvh', paddingTop: 'max(16px, env(safe-area-inset-top, 0px))', paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))' }} onClick={evento => evento.stopPropagation()} onKeyDown={teclado}>
+      <section ref={dialogoRef} role="dialog" aria-modal="true" aria-labelledby="evap-pdf-titulo" className="max-h-full w-full max-w-md overflow-y-auto rounded-3xl border border-slate-100 bg-white p-5 shadow-2xl sm:p-6" style={{ WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' }}>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 id="evap-pdf-titulo" className="text-lg font-bold text-slate-900">{listo ? 'PDF listo' : documento.estado === 'error' ? 'No se pudo preparar el PDF' : 'Preparando PDF'}</h2>
+            <p className="mt-1 text-xs text-slate-500">Proceso N° {documento.numProceso}</p>
+          </div>
+          <button ref={cerrarRef} type="button" onClick={onCerrar} disabled={compartiendo} aria-label="Cerrar opciones del PDF" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-600 hover:bg-slate-200 disabled:opacity-40"><X className="h-5 w-5" /></button>
+        </div>
+        {documento.estado === 'preparando' && (
+          <div role="status" className="flex items-center gap-3 py-8 text-sm leading-6 text-slate-600"><Loader2 className="h-6 w-6 shrink-0 animate-spin text-orange-600" /><p>Estamos preparando el informe. Al terminar podrás guardarlo o compartirlo.</p></div>
+        )}
+        {documento.estado === 'error' && (
+          <div className="mt-5 space-y-4"><p role="alert" className="rounded-xl border border-rose-100 bg-rose-50 p-3 text-sm leading-6 text-rose-700">{documento.error}</p><button type="button" onClick={onReintentar} className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-3 text-sm font-semibold text-white hover:bg-orange-700"><RefreshCw className="h-4 w-4" /> Volver a preparar</button></div>
+        )}
+        {listo && (
+          <>
+            <p className="mt-4 break-words rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-600">{documento.nombre}</p>
+            {desactualizado ? (
+              <div className="mt-4 space-y-3"><p role="status" className="text-sm leading-6 text-amber-800">Los parámetros de calificación cambiaron. Prepara nuevamente el PDF para incluir la calificación actual.</p><button type="button" onClick={onReintentar} className="min-h-[44px] w-full rounded-xl bg-orange-600 px-4 py-3 text-sm font-semibold text-white hover:bg-orange-700">Actualizar PDF</button></div>
+            ) : (
+              <div className="mt-4 space-y-2.5">
+                {documento.puedeCompartir && <button type="button" onClick={onCompartir} disabled={compartiendo} className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-orange-600 px-4 py-3 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-50">{compartiendo ? <Loader2 className="h-4 w-4 animate-spin" /> : <Share2 className="h-4 w-4" />} {compartiendo ? 'Abriendo opciones...' : 'Compartir PDF'}</button>}
+                <a href={documento.url} download={documento.nombre} target="_blank" rel="noopener noreferrer" type="application/pdf" onClick={onValidarEnlace} className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-800 hover:bg-slate-50"><Download className="h-4 w-4" /> Descargar PDF</a>
+                <a href={documento.url} target="_blank" rel="noopener noreferrer" type="application/pdf" onClick={onValidarEnlace} className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-slate-600 hover:bg-slate-50"><ExternalLink className="h-4 w-4" /> Abrir PDF</a>
+              </div>
+            )}
+            {!desactualizado && <p className="mt-4 text-xs leading-5 text-slate-500">{documento.puedeCompartir ? 'En iPhone puedes usar Compartir PDF y elegir Guardar en Archivos o una aplicación.' : 'Si el PDF se abre en el navegador, utiliza sus opciones para compartirlo o guardarlo.'}</p>}
+          </>
+        )}
+        {mensaje && <p role="status" className="mt-4 rounded-xl bg-amber-50 p-3 text-xs leading-5 text-amber-900">{mensaje}</p>}
+      </section>
+    </div>,
+    document.body,
+  );
+}
+
+
 export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null, userRole, usuarioId, usuarioNombre, puedeEditar = false, puedeEliminar = false }) {
   const [procesos, setProcesos] = useState([]);
   const [cargando, setCargando] = useState(true);
@@ -267,6 +680,10 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   const [variedades, setVariedades] = useState([]);
   const [huertos, setHuertos] = useState([]);
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
+  const [errorParametrosActuales, setErrorParametrosActuales] = useState('');
+  const parametrosActualesRef = useRef(null);
+  const solicitudParametrosRef = useRef(null);
+  const historialMontadoRef = useRef(false);
   // Menús y modales
   const [menuProcesoAbiertoId, setMenuProcesoAbiertoId] = useState(null);
   const [menuEscritorioPosicion, setMenuEscritorioPosicion] = useState(null);
@@ -327,6 +744,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   // Vistas: 'lista' | 'editar'
   const [vistaActual, setVistaActual] = useState('lista');
   const [procesoEnEdicion, setProcesoEnEdicion] = useState(null);
+  const [categoriaPersistida, setCategoriaPersistida] = useState('CAT-1');
+  const [guardandoCategoria, setGuardandoCategoria] = useState(false);
   const [cajaIndexEditandoModal, setCajaIndexEditandoModal] = useState(null);
   const [tabDefectosModal, setTabDefectosModal] = useState('calidad');
   // ================= ESTADOS PARA REPORTE PDF Y VISTA PREVIA =================
@@ -335,19 +754,78 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   const [datosVistaPrevia, setDatosVistaPrevia] = useState(null);
   const [fotosEdicion, setFotosEdicion] = useState({ procesoId: null, light: false, dark: false, cargando: false, error: '' });
   const [cargandoVistaPreviaId, setCargandoVistaPreviaId] = useState(null);
-  const [zoomVistaPrevia, setZoomVistaPrevia] = useState(1);
   const reporteRef = useRef();
-  const pinchDistanciaRef = useRef(null);
-  const pinchZoomRef = useRef(1);
+  const [panelPdf, setPanelPdf] = useState(null);
+  const [compartiendoPdf, setCompartiendoPdf] = useState(false);
+  const [mensajePdf, setMensajePdf] = useState('');
+  const generacionPdfRef = useRef(null);
+  const pdfPreparadoRef = useRef(null);
+  const compartiendoPdfRef = useRef(false);
+  const urlsPdfRef = useRef(new Set());
+  const temporizadoresPdfRef = useRef(new Set());
+  const informeModalAbierto = Boolean(datosVistaPrevia || panelPdf);
+  useEffect(() => {
+    if (!informeModalAbierto) return;
+    const anterior = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = anterior; };
+  }, [informeModalAbierto]);
+  useEffect(() => () => {
+    if (generacionPdfRef.current) generacionPdfRef.current.cancelada = true;
+    temporizadoresPdfRef.current.forEach(temporizador => clearTimeout(temporizador));
+    urlsPdfRef.current.forEach(url => URL.revokeObjectURL(url));
+    temporizadoresPdfRef.current.clear();
+    urlsPdfRef.current.clear();
+    pdfPreparadoRef.current = null;
+  }, []);
+  // Una sola consulta de parámetros en curso para carga, refresco y documentos.
+  // Todas las rutas comparten esta promesa: una respuesta anterior nunca puede
+  // llegar después de otra más reciente y sustituir su catálogo.
+  const solicitarParametrosVigentes = () => {
+    if (solicitudParametrosRef.current) return solicitudParametrosRef.current;
+    const solicitud = obtenerParametrosInforme()
+      .then(parametros => {
+        if (historialMontadoRef.current) {
+          const cambio = JSON.stringify(parametrosActualesRef.current) !== JSON.stringify(parametros);
+          parametrosActualesRef.current = parametros;
+          if (cambio) setParametrosActuales(parametros);
+          setErrorParametrosActuales('');
+        }
+        return parametros;
+      })
+      .catch(error => {
+        if (historialMontadoRef.current) {
+          const respaldo = parametrosActualesRef.current
+            ? ' Se conserva la última configuración válida recibida.'
+            : ' Las calificaciones permanecerán sin evaluación hasta recuperar la configuración.';
+          setErrorParametrosActuales(`No se pudieron actualizar los parámetros vigentes. ${error.message || 'Revisa la conexión con el servidor.'}${respaldo}`);
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (solicitudParametrosRef.current === solicitud) solicitudParametrosRef.current = null;
+      });
+    solicitudParametrosRef.current = solicitud;
+    return solicitud;
+  };
+  // Las acciones explícitas deben iniciar una lectura posterior al clic. Un
+  // polling pendiente puede haber leído una configuración anterior a la acción.
+  const solicitarParametrosRecientes = async () => {
+    const pendiente = solicitudParametrosRef.current;
+    if (pendiente) {
+      try { await pendiente; } catch (_) { /* Reintentar con una lectura nueva. */ }
+    }
+    return solicitarParametrosVigentes();
+  };
   const cargarDatos = async () => {
     setCargando(true);
     try {
-      const [inspRes, expRes, varRes, hueRes, paramRes] = await Promise.all([
-        fetch(`${API_URL}/api/inspecciones`).catch(() => null),
-        fetch(`${API_URL}/api/exportadoras`).catch(() => null),
-        fetch(`${API_URL}/api/variedades`).catch(() => null),
-        fetch(`${API_URL}/api/huertos`).catch(() => null),
-        fetch(`${API_URL}/api/parametros`).catch(() => null)
+      const [inspRes, expRes, varRes, hueRes] = await Promise.all([
+        fetch(`${API_URL}/api/inspecciones`, { cache: 'no-store' }).catch(() => null),
+        fetch(`${API_URL}/api/exportadoras`, { cache: 'no-store' }).catch(() => null),
+        fetch(`${API_URL}/api/variedades`, { cache: 'no-store' }).catch(() => null),
+        fetch(`${API_URL}/api/huertos`, { cache: 'no-store' }).catch(() => null),
+        solicitarParametrosVigentes().catch(() => null)
       ]);
       if (!inspRes?.ok) throw new Error('No fue posible consultar el historial de inspecciones.');
       const data = await inspRes.json();
@@ -367,13 +845,6 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         const dataHue = await hueRes.json();
         setHuertos(Array.isArray(dataHue) ? dataHue : []);
       }
-      if (paramRes && paramRes.ok) {
-        const dataParam = await paramRes.json();
-        setParametrosActuales({
-          calidad: Array.isArray(dataParam?.calidad) ? dataParam.calidad : [],
-          condicion: Array.isArray(dataParam?.condicion) ? dataParam.condicion : []
-        });
-      }
     } catch (err) {
       console.error('Error cargando datos:', err);
       setErrorSincronizacion(err.message || 'No se pudo sincronizar el historial.');
@@ -382,8 +853,30 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     }
   };
   useEffect(() => {
+    historialMontadoRef.current = true;
     cargarDatos();
+    const refrescarParametros = () => {
+      if (document.visibilityState === 'hidden') return;
+      solicitarParametrosVigentes().catch(() => {});
+    };
+    const intervalo = setInterval(refrescarParametros, 3000);
+    window.addEventListener('focus', refrescarParametros);
+    window.addEventListener('online', refrescarParametros);
+    document.addEventListener('visibilitychange', refrescarParametros);
+    return () => {
+      historialMontadoRef.current = false;
+      clearInterval(intervalo);
+      window.removeEventListener('focus', refrescarParametros);
+      window.removeEventListener('online', refrescarParametros);
+      document.removeEventListener('visibilitychange', refrescarParametros);
+    };
   }, []);
+  // La vista previa abierta sigue la configuración vigente. El documento PDF
+  // conserva, en datosReporte, el catálogo capturado al preparar su descarga.
+  useEffect(() => {
+    if (!parametrosCalificacionCompletos(parametrosActuales)) return;
+    setDatosVistaPrevia(actual => actual ? { ...actual, parametrosInforme: parametrosActuales } : actual);
+  }, [parametrosActuales]);
   useEffect(() => {
     const media = window.matchMedia('(max-width: 767px)');
     const actualizar = () => setEsMovil(media.matches);
@@ -431,15 +924,14 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     }
     return { texto: 'Sin fecha', valorFiltro: '' };
   };
-  const obtenerParametrosProceso = proceso => {
-    const snapshot = proceso?.parametrosSnapshot || proceso?.parametros_snapshot || {};
-    return {
-      calidad: Array.isArray(snapshot.calidad) && snapshot.calidad.length ? snapshot.calidad : parametrosActuales.calidad,
-      condicion: Array.isArray(snapshot.condicion) && snapshot.condicion.length ? snapshot.condicion : parametrosActuales.condicion
-    };
+  const obtenerParametrosProceso = (proceso, parametrosOverride) => {
+    // El snapshot original se conserva en el proceso, pero la evaluación de
+    // Historial siempre utiliza Ajustes vigentes o un catálogo explícito fresco.
+    const elegidos = parametrosOverride === undefined ? parametrosActuales : parametrosOverride;
+    return parametrosCalificacionCompletos(elegidos) ? elegidos : { calidad: [], condicion: [] };
   };
-  const obtenerCatalogoProceso = proceso => {
-    const params = obtenerParametrosProceso(proceso);
+  const obtenerCatalogoProceso = (proceso, parametrosOverride) => {
+    const params = obtenerParametrosProceso(proceso, parametrosOverride);
     const calidad = params.calidad.filter(p => p?.nombre && p.nombre !== SUM_CALIDAD);
     const condicion = params.condicion.filter(p => p?.nombre && p.nombre !== SUM_CONDICION);
     const nombresCalidad = [...new Set([
@@ -452,9 +944,9 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     ])];
     return { params, calidad, condicion, nombresCalidad, nombresCondicion };
   };
-  const calcularMetricas = proceso => {
-    if (!proceso) return { pExp: '100,0', pExpNum: 100, pCal: '0.0', pCond: '0.0', nota: '-', estado: 'Aprobado', promLight: '0,0', promDark: '0,0', acumuladoFrutos: 0 };
-    const { params, calidad, condicion } = obtenerCatalogoProceso(proceso);
+  const calcularMetricas = (proceso, parametrosOverride) => {
+    if (!proceso) return { pExp: '100,0', pExpNum: 100, pCal: '0.0', pCond: '0.0', nota: '-', estado: 'Sin evaluación', promLight: '0,0', promDark: '0,0', acumuladoFrutos: 0 };
+    const { params, calidad, condicion } = obtenerCatalogoProceso(proceso, parametrosOverride);
     const cajas = Array.isArray(proceso.cajas) ? proceso.cajas : [];
     let totalFrutos = 0, totalCal = 0, totalCond = 0;
     let sumBrixLight = 0, countBrixLight = 0, sumBrixDark = 0, countBrixDark = 0;
@@ -463,11 +955,13 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       if (!c) return;
       totalFrutos += parseInt(c.frutos) || 0;
       Object.entries(c.defCalidad || {}).forEach(([nombre, valor]) => {
+        if (nombre === SUM_CALIDAD || nombre === SUM_CONDICION) return;
         const v = parseInt(valor) || 0;
         totalCal += v;
         agregadoCal[nombre] = (agregadoCal[nombre] || 0) + v;
       });
       Object.entries(c.defCondicion || {}).forEach(([nombre, valor]) => {
+        if (nombre === SUM_CALIDAD || nombre === SUM_CONDICION) return;
         const v = parseInt(valor) || 0;
         totalCond += v;
         agregadoCond[nombre] = (agregadoCond[nombre] || 0) + v;
@@ -482,7 +976,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     let nivelCalidad = 1, nivelCondicion = 1;
     const sumCal = params.calidad.find(p => p.nombre === SUM_CALIDAD);
     const sumCond = params.condicion.find(p => p.nombre === SUM_CONDICION);
-    const tieneParametros = !!(sumCal && sumCond);
+    const tieneParametros = parametrosCalificacionCompletos(params);
     if (totalFrutos > 0 && tieneParametros) {
       nivelCalidad = Math.max(nivelCalidad, nivelPorLimite(pCal, numeroParametro(sumCal.limAB), numeroParametro(sumCal.limBC)));
       calidad.forEach(p => {
@@ -495,13 +989,12 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         nivelCondicion = Math.max(nivelCondicion, nivelPorLimite(pct, numeroParametro(p.lim12), numeroParametro(p.lim23)));
       });
     }
-    const notaCalculada = totalFrutos && tieneParametros
+    const notaCalculada = totalFrutos > 0 && tieneParametros
       ? `${nivelCalidad === 3 ? 'C' : nivelCalidad === 2 ? 'B' : 'A'}${nivelCondicion}`
       : '-';
-    const notaGuardada = /^[ABC][123]$/.test(String(proceso.estado || '')) ? proceso.estado : '-';
-    const nota = notaCalculada !== '-' ? notaCalculada : notaGuardada;
+    const nota = notaCalculada;
     const objetado = nota !== '-' && (nota.startsWith('C') || nota.endsWith('3'));
-    const estado = proceso.estado === 'En curso' ? 'En curso' : proceso.estado === 'Cancelado' ? 'Cancelado' : objetado ? 'Objetado' : 'Aprobado';
+    const estado = proceso.estado === 'En curso' ? 'En curso' : proceso.estado === 'Cancelado' ? 'Cancelado' : nota === '-' ? 'Sin evaluación' : objetado ? 'Objetado' : 'Aprobado';
     return {
       pExp: pExp.toFixed(1).replace('.', ','), pExpNum: pExp,
       pCal: pCal.toFixed(1), pCond: pCond.toFixed(1), nota, estado,
@@ -512,8 +1005,10 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   };
   const calcularTotalesCaja = (caja) => {
     if (!caja) return { tCal: 0, tCond: 0, pCal: '0.0', pCond: '0.0', pExp: '100.0' };
-    const tCal = Object.values(caja.defCalidad || {}).reduce((a, b) => a + (parseInt(b) || 0), 0);
-    const tCond = Object.values(caja.defCondicion || {}).reduce((a, b) => a + (parseInt(b) || 0), 0);
+    const sumarDefectos = valores => Object.entries(valores || {}).reduce((suma, [nombre, cantidad]) =>
+      nombre === SUM_CALIDAD || nombre === SUM_CONDICION ? suma : suma + (parseInt(cantidad) || 0), 0);
+    const tCal = sumarDefectos(caja.defCalidad);
+    const tCond = sumarDefectos(caja.defCondicion);
     const f = parseInt(caja.frutos) || 0;
     const pCal = f ? ((tCal / f) * 100).toFixed(1) : '0.0';
     const pCond = f ? ((tCond / f) * 100).toFixed(1) : '0.0';
@@ -524,24 +1019,25 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   const obtenerDatosInforme = async proceso => {
     if (!proceso) throw new Error('No se encontro el proceso para preparar el informe.');
     const id = proceso.id || proceso._id;
-    // La identidad se resuelve ANTES de montar la vista previa o el PDF.
-    const plantaInforme = await obtenerPlantaInforme();
-    validarPlantaDatosInforme(proceso, plantaInforme);
-    let datosCompletos = proceso;
-    try {
-      const res = await fetch(`${API_URL}/api/procesos/${id}/informe`, { cache: 'no-store', redirect: 'error' });
-      if (res.ok) {
-        const detalle = await res.json();
-        datosCompletos = { ...proceso, ...detalle, id: proceso.id || detalle.proceso_id, fotoLight: detalle.fotoLight || null, fotoDark: detalle.fotoDark || null };
+    const consultarDetalle = async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/procesos/${id}/informe`, { cache: 'no-store', redirect: 'error' });
+        if (res.ok) {
+          const detalle = await res.json();
+          return { ...proceso, ...detalle, id: proceso.id || detalle.proceso_id, fotoLight: detalle.fotoLight || null, fotoDark: detalle.fotoDark || null };
+        }
+      } catch (_) {
+        // Se conserva el mismo respaldo de la lista si falla el detalle.
       }
-    } catch (_) {
-      // Se conserva el respaldo con los datos de la lista si falla el detalle.
-    }
+      return proceso;
+    };
+    // Son lecturas independientes de la misma API. Se ejecutan a la vez y
+    // TODAS las validaciones siguen ocurriendo antes de montar el informe.
+    const [plantaInforme, datosCompletos, parametrosInforme] = await Promise.all([
+      obtenerPlantaInforme(), consultarDetalle(), solicitarParametrosRecientes(),
+    ]);
+    validarPlantaDatosInforme(proceso, plantaInforme);
     validarPlantaDatosInforme(datosCompletos, plantaInforme);
-    const snapshot = datosCompletos.parametrosSnapshot || datosCompletos.parametros_snapshot || null;
-    // Mismo criterio que PlantillaInforme: no reemplazar el snapshot historico.
-    const tieneSnapshot = !!(snapshot?.calidad?.length || snapshot?.condicion?.length);
-    const parametrosInforme = tieneSnapshot ? null : await obtenerParametrosInforme();
     return {
       ...datosCompletos,
       planta: plantaInforme.plantaNombre,
@@ -555,7 +1051,6 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     setCargandoVistaPreviaId(procesoId);
     try {
       const procesoEncontrado = procesos.find(p => p.id === procesoId || p._id === procesoId);
-      setZoomVistaPrevia(window.innerWidth < 640 ? Math.min(0.42, Math.max(0.28, (window.innerWidth - 38) / 816)) : 1);
       setDatosVistaPrevia(await obtenerDatosInforme(procesoEncontrado));
     } catch (error) {
       setDatosVistaPrevia(null);
@@ -563,49 +1058,131 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       alert(`No se pudo abrir el informe: ${error.message}`);
     } finally { setCargandoVistaPreviaId(null); }
   };
-  const distanciaDedos = touches => {
-    if (!touches || touches.length < 2) return 0;
-    const dx = touches[0].clientX - touches[1].clientX, dy = touches[0].clientY - touches[1].clientY;
-    return Math.hypot(dx, dy);
+  const retirarPdfPreparado = () => {
+    const anterior = pdfPreparadoRef.current;
+    pdfPreparadoRef.current = null;
+    if (!anterior?.url) return;
+    // El enlace abierto en otra pestaña necesita seguir existiendo al cerrar
+    // este panel. No revocar justo después de click, share o window.open.
+    const temporizador = setTimeout(() => {
+      URL.revokeObjectURL(anterior.url);
+      urlsPdfRef.current.delete(anterior.url);
+      temporizadoresPdfRef.current.delete(temporizador);
+    }, 120000);
+    temporizadoresPdfRef.current.add(temporizador);
   };
-  const iniciarPinch = e => {
-    if (e.touches?.length !== 2) return;
-    pinchDistanciaRef.current = distanciaDedos(e.touches);
-    pinchZoomRef.current = zoomVistaPrevia;
+  const cerrarPanelPdf = () => {
+    if (compartiendoPdfRef.current) return;
+    if (generacionPdfRef.current) generacionPdfRef.current.cancelada = true;
+    retirarPdfPreparado();
+    setPanelPdf(null);
+    setMensajePdf('');
   };
-  const moverPinch = e => {
-    if (e.touches?.length !== 2 || !pinchDistanciaRef.current) return;
-    e.preventDefault();
-    const factor = distanciaDedos(e.touches) / pinchDistanciaRef.current;
-    setZoomVistaPrevia(Math.min(1.8, Math.max(0.28, pinchZoomRef.current * factor)));
+  const pdfTieneParametrosVigentes = documento => {
+    const vigentes = parametrosActualesRef.current;
+    return !vigentes || JSON.stringify(documento?.parametrosInforme) === JSON.stringify(vigentes);
   };
-  const terminarPinch = () => { pinchDistanciaRef.current = null; };
-  const descargarPDF = async (procesoId) => {
-    setGenerandoReporteId(procesoId);
+  const validarAccionPdf = evento => {
+    const documento = pdfPreparadoRef.current;
+    if (!documento || !pdfTieneParametrosVigentes(documento)) {
+      evento?.preventDefault();
+      setMensajePdf('Los parámetros cambiaron. Prepara nuevamente el PDF para usar la calificación actual.');
+      return false;
+    }
+    return true;
+  };
+  // Se llama directamente desde un toque sobre el PDF YA preparado. No hay
+  // fetch, rasterización ni await antes de navigator.share: iOS exige un gesto
+  // reciente del usuario. Cancelar el menú nativo no inicia otra descarga.
+  const compartirPDF = () => {
+    if (compartiendoPdfRef.current || !validarAccionPdf()) return;
+    const documento = pdfPreparadoRef.current;
+    if (!puedeCompartirArchivoPdf(documento.archivo)) {
+      setMensajePdf(window.isSecureContext === false
+        ? 'Para compartir desde este navegador, abre EVAP con HTTPS. También puedes descargar o abrir el PDF.'
+        : 'Este navegador no permite compartir archivos. Utiliza Descargar PDF o Abrir PDF.');
+      return;
+    }
+    compartiendoPdfRef.current = true;
+    setCompartiendoPdf(true);
+    setMensajePdf('');
+    const finalizar = () => {
+      compartiendoPdfRef.current = false;
+      if (historialMontadoRef.current) setCompartiendoPdf(false);
+    };
+    const informarError = error => {
+      if (error?.name !== 'AbortError' && historialMontadoRef.current) {
+        console.error('No se pudo compartir el PDF:', error);
+        setMensajePdf('No se pudo abrir el menú para compartir. Puedes intentarlo de nuevo, descargar el archivo o abrir el PDF.');
+      }
+    };
     try {
-      const procesoEncontrado = procesos.find(p => p.id === procesoId || p._id === procesoId);
+      const resultado = navigator.share({ files: [documento.archivo], title: documento.nombre });
+      Promise.resolve(resultado).catch(informarError).finally(finalizar);
+    } catch (error) { informarError(error); finalizar(); }
+  };
+  const descargarPDF = async (procesoId) => {
+    // Solo se prepara una captura a la vez, incluso ante toques rápidos.
+    if (generacionPdfRef.current || compartiendoPdfRef.current) return;
+    const trabajo = { cancelada: false };
+    generacionPdfRef.current = trabajo;
+    retirarPdfPreparado();
+    setMensajePdf('');
+    setMenuProcesoAbiertoId(null);
+    setGenerandoReporteId(procesoId);
+    const procesoEncontrado = procesos.find(p => p.id === procesoId || p._id === procesoId);
+    setPanelPdf({ estado: 'preparando', procesoId, numProceso: procesoEncontrado?.numProceso || procesoId });
+    let canvas;
+    const comprobarTrabajo = () => {
+      if (trabajo.cancelada || !historialMontadoRef.current) {
+        const error = new Error('Preparación cancelada.');
+        error.name = 'AbortError';
+        throw error;
+      }
+    };
+    try {
+      if (!procesoEncontrado) throw new Error('No se encontró el proceso para preparar el informe.');
+      if (procesoEncontrado.estado === 'En curso') throw new Error('Finaliza el proceso antes de generar su informe.');
       const datosCompletos = await obtenerDatosInforme(procesoEncontrado);
+      comprobarTrabajo();
       setDatosReporte(datosCompletos);
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // Espera el montaje real, sin suponer que React terminó a los 300 ms.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      for (let intento = 0; !reporteRef.current && intento < 39; intento += 1) {
+        comprobarTrabajo();
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       if (!reporteRef.current) throw new Error("El componente PDF no se pudo montar.");
-      if (document.fonts?.ready) await document.fonts.ready;
+      comprobarTrabajo();
       const imagenes = Array.from(reporteRef.current.querySelectorAll('img'));
-      await Promise.all(imagenes.map(img => img.complete && img.naturalWidth > 0 ? Promise.resolve() : new Promise(resolve => { img.onload = resolve; img.onerror = resolve; })));
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const canvas = await html2canvas(reporteRef.current, {
-        scale: 4,
+      // Tipografía e imágenes se esperan juntas, conservando los controles de
+      // carga y los tiempos límite de v43, sin añadir esperas secuenciales.
+      await Promise.all([esperarFuentesInforme(), ...imagenes.map(imagen => esperarImagenInforme(imagen))]);
+      comprobarTrabajo();
+      await new Promise(resolve => {
+        const temporizador = setTimeout(resolve, 400);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(temporizador); resolve(); }));
+      });
+      comprobarTrabajo();
+      canvas = await html2canvas(reporteRef.current, {
+        scale: escalaCapturaInforme(),
         useCORS: true,
-        allowTaint: true,
+        allowTaint: false,
         logging: false,
         backgroundColor: '#ffffff',
         imageTimeout: 15000,
         removeContainer: true,
+        scrollX: 0,
+        scrollY: 0,
         width: 816,
         height: 1056,
         windowWidth: 816,
         windowHeight: 1056
       });
-      const imgData = canvas.toDataURL('image/png');
+      comprobarTrabajo();
+      if (!canvas?.width || !canvas?.height) throw new Error('La captura del informe quedó vacía. Vuelve a preparar el PDF.');
+      const imgData = await convertirCanvasAPngInforme(canvas);
+      comprobarTrabajo();
       const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'letter', compress: true, precision: 16 });
       const pdfWidth = pdf.internal.pageSize.getWidth();
       const pdfPageHeight = pdf.internal.pageSize.getHeight();
@@ -618,22 +1195,46 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       const altoInforme = canvas.height * escala;
       const posX = (pdfWidth - anchoInforme) / 2;
       const posY = (pdfPageHeight - altoInforme) / 2;
-      pdf.addImage(imgData, 'PNG', posX, posY, anchoInforme, altoInforme);
+      // FAST cambia el esfuerzo de compresión PNG, no sus píxeles. Evita el
+      // SLOW implícito de jsPDF cuando el documento activa compress:true.
+      pdf.addImage(imgData, 'PNG', posX, posY, anchoInforme, altoInforme, undefined, 'FAST');
       const nombreProceso = limpiarNombreArchivo(datosCompletos.numProceso || procesoEncontrado?.numProceso || procesoId);
       const nombreHuerto = limpiarNombreArchivo(datosCompletos.huerto || datosCompletos.productor || procesoEncontrado?.huerto || procesoEncontrado?.productor || 'Sin huerto');
-      // '：' tiene aspecto de dos puntos, pero es válido como carácter de archivo en Windows.
-      pdf.save(`Informe de calidad, proceso N°${nombreProceso}, Huerto：${nombreHuerto}.pdf`);
+      const nombre = `Informe de calidad, proceso N°${nombreProceso}, Huerto：${nombreHuerto}.pdf`;
+      const blob = pdf.output('blob');
+      if (!blob || blob.size === 0) throw new Error('No se pudo crear el archivo PDF. Vuelve a intentarlo.');
+      comprobarTrabajo();
+      const archivo = typeof File === 'function' ? new File([blob], nombre, { type: 'application/pdf', lastModified: Date.now() }) : null;
+      const url = URL.createObjectURL(blob);
+      urlsPdfRef.current.add(url);
+      const documento = {
+        estado: 'listo', procesoId, numProceso: datosCompletos.numProceso || procesoId,
+        nombre, blob, archivo, url, parametrosInforme: datosCompletos.parametrosInforme,
+        puedeCompartir: puedeCompartirArchivoPdf(archivo),
+      };
+      pdfPreparadoRef.current = documento;
+      setPanelPdf(documento);
     } catch (error) {
-      console.error("Error exacto al generar PDF:", error);
-      alert(`Error técnico: ${error.message}`);
+      if (error?.name !== 'AbortError' && !trabajo.cancelada && historialMontadoRef.current) {
+        console.error('No se pudo preparar el PDF:', error);
+        setPanelPdf({ estado: 'error', procesoId, numProceso: procesoEncontrado?.numProceso || procesoId, error: error.message || 'Revisa la conexión y vuelve a intentarlo.' });
+      }
     } finally {
-      setDatosReporte(null);
-      setGenerandoReporteId(null);
-      setMenuProcesoAbiertoId(null);
+      // Libera la memoria de la captura en cuanto el Blob está terminado.
+      if (canvas) { canvas.width = 1; canvas.height = 1; }
+      if (generacionPdfRef.current === trabajo) {
+        generacionPdfRef.current = null;
+        if (historialMontadoRef.current) {
+          setDatosReporte(null);
+          setGenerandoReporteId(null);
+        }
+      }
     }
   };
   const abrirEdicionProceso = (proceso) => {
-    if (!proceso) return;
+    if (!proceso || proceso.estado === 'En curso') return;
+    const categoriaOriginal = categoriaNormalizada(proceso.categoria);
+    setCategoriaPersistida(categoriaOriginal);
     const idFotos = proceso.id || proceso._id;
     // La lista /api/inspecciones no incluye las imágenes completas; consultamos
     // solo el estado al abrir edición para no descargar fotos de todos los procesos.
@@ -665,6 +1266,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       productor: proceso.productor || '',
       huerto: proceso.huerto || '',
       variedad: proceso.variedad || '',
+      categoria: categoriaOriginal,
       cajas: cajasNormalizadas.length ? cajasNormalizadas : [{
         numCaja: 1, esNuevaCaja: true, frutos: '100', calibre: '', tempPulpa: '', color: '', brix: '', observacion: '', usuarioId: usuarioId || null, usuario: usuarioNombre || 'Edición historial',
         defCalidad: crearMapaDefectos(nombresCalidad), defCondicion: crearMapaDefectos(nombresCondicion)
@@ -674,24 +1276,78 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     setMenuProcesoAbiertoId(null);
   };
   const cerrarEdicion = () => {
+    if (guardandoCategoria) return;
     setProcesoEnEdicion(null);
     setCajaIndexEditandoModal(null);
     setVistaActual('lista');
   };
+  // Actualiza solamente la columna procesos.categoria: NO toca cajas,
+  // defectos, fotos, temperaturas, calificación ni otros datos del proceso.
+  const guardarCategoriaProceso = async () => {
+    if (!puedeEditar || guardandoCategoria || !procesoEnEdicion) return;
+    const id = Number(procesoEnEdicion.id ?? procesoEnEdicion._id);
+    const categoriaNueva = categoriaNormalizada(procesoEnEdicion.categoria);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      alert('No se pudo identificar el proceso que deseas actualizar.');
+      return;
+    }
+    if (categoriaNueva === categoriaPersistida) return;
+
+    setGuardandoCategoria(true);
+    try {
+      // Reutiliza la sesión autenticada de EVAP (emitida al iniciar sesión).
+      // La cookie es alternativa cuando frontend y API comparten origen.
+      let token = '';
+      try {
+        const sesion = JSON.parse(localStorage.getItem('qc_user_session') || '{}');
+        token = typeof sesion.tokenTemperaturas === 'string'
+          ? sesion.tokenTemperaturas.trim() : '';
+      } catch (_) { /* Se intentará mediante la cookie HTTP-only. */ }
+
+      const respuesta = await fetch(`${API_URL}/api/procesos/${id}/categoria`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ categoria: categoriaNueva })
+      });
+      const resultado = await respuesta.json().catch(() => ({}));
+      if (!respuesta.ok) {
+        throw new Error(resultado.error || `Error HTTP ${respuesta.status} al actualizar la categoría.`);
+      }
+      const categoriaGuardada = categoriaNormalizada(resultado.categoria);
+      setCategoriaPersistida(categoriaGuardada);
+      setProcesoEnEdicion(prev => prev && Number(prev.id ?? prev._id) === id
+        ? { ...prev, categoria: categoriaGuardada } : prev);
+      setProcesos(prev => prev.map(p => Number(p.id ?? p._id) === id
+        ? { ...p, categoria: categoriaGuardada } : p));
+      alert(`Categoría del proceso actualizada a ${categoriaGuardada}.`);
+    } catch (error) {
+      console.error('Error actualizando categoría del proceso:', error);
+      alert(error.message || 'No fue posible guardar la categoría.');
+    } finally {
+      setGuardandoCategoria(false);
+    }
+  };
+
   const guardarCambiosProceso = async () => {
-    if (!procesoEnEdicion) return;
-    const metricas = calcularMetricas(procesoEnEdicion);
+    if (!procesoEnEdicion || guardandoCategoria) return;
     const invalida = (procesoEnEdicion.cajas || []).find(c => c.tempPulpa != null && String(c.tempPulpa).trim() !== '' && leerTempPulpa(c.tempPulpa) === null);
     if (invalida) return alert('Hay una Temp pulpa no válida. Utiliza números con hasta dos decimales.');
     const nuevaSinTemp = (procesoEnEdicion.cajas || []).some(c => c.esNuevaCaja && leerTempPulpa(c.tempPulpa) === null);
     if (nuevaSinTemp) return alert('Registra Temp pulpa (°C) en las cajas nuevas antes de guardar.');
     try {
+      const parametrosEdicion = await solicitarParametrosRecientes();
+      const metricas = calcularMetricas(procesoEnEdicion, parametrosEdicion);
       const payload = {
         numProceso: procesoEnEdicion.numProceso,
         exportadora: procesoEnEdicion.exportadora,
         csg: procesoEnEdicion.csg,
         variedad: procesoEnEdicion.variedad,
-        estado: metricas.nota !== '-' ? metricas.nota : procesoEnEdicion.estado,
+        categoria: categoriaNormalizada(procesoEnEdicion.categoria),
+        estado: ['En curso', 'Cancelado'].includes(procesoEnEdicion.estado) ? procesoEnEdicion.estado : metricas.nota !== '-' ? metricas.nota : 'Sin evaluación',
         cajas: (procesoEnEdicion.cajas || []).map(({ esNuevaCaja, ...c }) => c),
         productor: procesoEnEdicion.productor,
         huerto: procesoEnEdicion.huerto
@@ -711,7 +1367,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       }
     } catch (err) {
       console.error(err);
-      alert("❌ Error de conexión al servidor backend.");
+      alert(`❌ No se pudo guardar el proceso: ${err.message || 'Error de conexión al servidor backend.'}`);
     }
   };
   const handleCSGChange = (codigoCsg) => {
@@ -805,9 +1461,10 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     if (exportandoExcel) return;
     setExportandoExcel(true);
     try {
-      const [respuesta, planta] = await Promise.all([
+      const [respuesta, planta, parametrosExportacion] = await Promise.all([
         fetch(`${API_URL}/api/inspecciones`, { cache: 'no-store' }),
         obtenerPlantaInforme(),
+        solicitarParametrosRecientes(),
       ]);
       if (!respuesta.ok) throw new Error(`No se pudo obtener el historial completo (HTTP ${respuesta.status}).`);
       const lista = await respuesta.json();
@@ -822,7 +1479,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
         const numero = Number(String(valor ?? '').replace(',', '.'));
         return Number.isFinite(numero) ? numero : null;
       };
-      const contar = valores => Object.values(valores || {}).reduce((suma, cantidad) => suma + (parseInt(cantidad, 10) || 0), 0);
+      const contar = valores => Object.entries(valores || {}).reduce((suma, [nombre, cantidad]) =>
+        nombre === SUM_CALIDAD || nombre === SUM_CONDICION ? suma : suma + (parseInt(cantidad, 10) || 0), 0);
       const formatearHoraChile = valor => {
         if (!valor) return '';
         const fecha = new Date(valor);
@@ -833,7 +1491,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       procesosOrdenados.forEach(proceso => {
         const cajasProceso = Array.isArray(proceso.cajas) ? proceso.cajas : [];
         const fechaProceso = obtenerFechaProceso(proceso).texto;
-        const metricas = calcularMetricas(proceso);
+        const metricas = calcularMetricas(proceso, parametrosExportacion);
         const frutos = cajasProceso.reduce((suma, caja) => suma + (parseInt(caja?.frutos, 10) || 0), 0);
         const identificador = convertirNumero(proceso.numProceso) ?? String(proceso.numProceso || '');
         registrosProcesos.push([
@@ -947,7 +1605,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   useEffect(() => {
     if (paginaActual > totalPaginas) setPaginaActual(totalPaginas);
   }, [paginaActual, totalPaginas]);
-  const estadoSincronizacionTexto = cargando ? 'Sincronizando...' : errorSincronizacion ? 'Error de sincronización' : 'Sincronizado';
+  const errorEstadoSincronizacion = errorSincronizacion || errorParametrosActuales;
+  const estadoSincronizacionTexto = cargando ? 'Sincronizando...' : errorEstadoSincronizacion ? 'Error de sincronización' : 'Sincronizado';
   const horaUltimaSincronizacion = ultimaSincronizacion ? new Intl.DateTimeFormat('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hour12: false }).format(ultimaSincronizacion) : null;
   const obtenerBadgeCalificacion = (nota, estado) => {
     if (estado === 'En curso' || estado === 'Cancelado' || !nota || nota === '-') {
@@ -1156,8 +1815,9 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
               </div>
             </div>
 
-            {errorSincronizacion && (
-              <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{errorSincronizacion}</p>
+            <p className="text-[10px] text-slate-500">Calificación con parámetros vigentes</p>
+            {errorEstadoSincronizacion && (
+              <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{errorEstadoSincronizacion}</p>
             )}
           </div>
 
@@ -1224,8 +1884,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
                                 <Edit3 className="h-4 w-4 text-blue-600" /> Editar proceso {isEnCurso ? '(En curso)' : ''}
                               </button>
                             )}
-                            <button type="button" disabled={isEnCurso || generandoReporteId === id} onClick={() => { setMenuProcesoAbiertoId(null); descargarPDF(id); }} className="flex w-full items-center gap-2.5 px-3 py-3 text-[12px] font-semibold text-slate-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-40">
-                              <Download className="h-4 w-4 text-emerald-600" /> {generandoReporteId === id ? 'Generando PDF...' : 'Descargar informe PDF'}
+                            <button type="button" disabled={isEnCurso || generandoReporteId !== null} onClick={() => { setMenuProcesoAbiertoId(null); descargarPDF(id); }} className="flex w-full items-center gap-2.5 px-3 py-3 text-[12px] font-semibold text-slate-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-40">
+                              <Download className="h-4 w-4 text-emerald-600" /> {generandoReporteId === id ? 'Preparando PDF...' : 'Guardar o compartir PDF'}
                             </button>
                             {puedeEliminar && (
                               <button type="button" disabled={isEnCurso} onClick={() => solicitarEliminarProceso(proc)} className="flex w-full items-center gap-2.5 px-3 py-3 text-[12px] font-semibold text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40">
@@ -1339,7 +1999,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
               </div>
             </div>
             <p className="flex items-center justify-center gap-1.5 text-[11px] font-medium text-slate-500">
-              <span className={`h-2 w-2 rounded-full ${errorSincronizacion ? 'bg-red-500' : cargando ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></span>
+              <span className={`h-2 w-2 rounded-full ${errorEstadoSincronizacion ? 'bg-red-500' : cargando ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></span>
               {horaUltimaSincronizacion ? `Última sincronización: ${horaUltimaSincronizacion} hrs` : 'Esperando sincronización'}
             </p>
           </footer>
@@ -1351,12 +2011,14 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
                 <div className="flex items-center gap-3 flex-wrap">
                   <div className="w-1.5 h-8 rounded-full bg-amber-500 shrink-0"></div>
                   <h1 className="text-2xl md:text-[26px] font-extrabold tracking-tight text-slate-900">Historial de procesos finalizados</h1>
-                  <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold border ${errorSincronizacion ? 'bg-red-50 text-red-700 border-red-200' : cargando ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-emerald-100 text-emerald-700 border-emerald-200'}`}>
-                    <span className={`w-2 h-2 rounded-full ${errorSincronizacion ? 'bg-red-500' : cargando ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></span>
+                  <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold border ${errorEstadoSincronizacion ? 'bg-red-50 text-red-700 border-red-200' : cargando ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-emerald-100 text-emerald-700 border-emerald-200'}`}>
+                    <span className={`w-2 h-2 rounded-full ${errorEstadoSincronizacion ? 'bg-red-500' : cargando ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'}`}></span>
                     {estadoSincronizacionTexto}
                   </span>
                 </div>
                 <p className="mt-1 text-sm text-slate-500">Módulo de gestión y revisión de procesos sincronizados</p>
+                <p className="mt-1 text-xs text-slate-500">Calificación con parámetros vigentes</p>
+                {errorEstadoSincronizacion && <p role="alert" className="mt-2 text-xs text-red-700">{errorEstadoSincronizacion}</p>}
               </div>
               <div className="flex flex-wrap items-center gap-3 lg:justify-end">
                 {esAdministrador && (
@@ -1571,12 +2233,12 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
                                   )}
                                   <button
                                     onClick={() => !isEnCurso && descargarPDF(proc.id)}
-                                    disabled={generandoReporteId === proc.id || isEnCurso}
+                                    disabled={generandoReporteId !== null || isEnCurso}
                                     className={`flex w-full items-center gap-3 px-4 py-3.5 text-xs font-bold transition-colors ${isEnCurso ? 'cursor-not-allowed bg-slate-50 opacity-50' : 'text-slate-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50'}`}
                                   >
                                     <Download className={`w-4 h-4 ${isEnCurso ? 'text-slate-400' : 'text-emerald-600'}`} />
                                     <div className="flex flex-col text-left">
-                                      <span className={isEnCurso ? 'text-slate-500' : ''}>{generandoReporteId === proc.id ? 'Generando...' : 'Descargar Informe PDF'}</span>
+                                      <span className={isEnCurso ? 'text-slate-500' : ''}>{generandoReporteId === proc.id ? 'Preparando PDF...' : 'Guardar o compartir PDF'}</span>
                                       {isEnCurso && <span className="mt-0.5 text-[9px] font-bold uppercase text-rose-600">Cerrar para descargar</span>}
                                     </div>
                                   </button>
@@ -1663,39 +2325,33 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
           </div>
         )}
         {datosVistaPrevia && (
-          <div className="fixed inset-0 z-50 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-fade-in">
-            <div className="bg-white rounded-[2rem] shadow-2xl w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden relative">
-              <div className="flex justify-between items-center px-6 py-4 border-b border-slate-100 bg-white z-10">
-                <div>
-                  <h3 className="font-black text-slate-900 text-lg flex items-center gap-2">
-                    Vista Previa del Informe
-                    {datosVistaPrevia.estado === 'En curso' && (
-                      <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded text-[10px] uppercase font-bold animate-pulse">En curso</span>
-                    )}
-                  </h3>
-                  <p className="text-xs text-slate-500">Proceso N° {datosVistaPrevia.numProceso || datosVistaPrevia.id}<span className="sm:hidden"> · Pellizca con dos dedos para ampliar o reducir</span></p>
-                </div>
-                <div className="flex items-center gap-3">
-                  <button onClick={() => descargarPDF(datosVistaPrevia.id || datosVistaPrevia._id)} disabled={generandoReporteId === (datosVistaPrevia.id || datosVistaPrevia._id) || datosVistaPrevia.estado === 'En curso'} className="px-4 py-2 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl text-xs flex items-center gap-2 shadow-sm transition-colors disabled:opacity-50">
-                    <Download className="w-4 h-4" /> {generandoReporteId === (datosVistaPrevia.id || datosVistaPrevia._id) ? 'Generando...' : 'Descargar PDF'}
-                  </button>
-                  <button onClick={() => setDatosVistaPrevia(null)} className="p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors"><X className="w-5 h-5" /></button>
-                </div>
-              </div>
-              <div className="flex-1 overflow-auto bg-slate-200 p-2 sm:p-6 custom-scrollbar" onTouchStart={iniciarPinch} onTouchMove={moverPinch} onTouchEnd={terminarPinch} onTouchCancel={terminarPinch}>
-                <div className="min-w-full flex justify-center items-start">
-                  <div className="relative shrink-0" style={{ width: `${816 * zoomVistaPrevia}px`, height: `${1056 * zoomVistaPrevia}px` }}>
-                    <div className="absolute left-0 top-0 shadow-2xl origin-top-left" style={{ transform: `scale(${zoomVistaPrevia})`, width: '816px', height: '1056px' }}><PlantillaInforme datos={datosVistaPrevia} parametros={datosVistaPrevia.parametrosInforme} /></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+          <VisorInformeProceso
+            datos={datosVistaPrevia}
+            parametros={datosVistaPrevia.parametrosInforme}
+            onCerrar={() => setDatosVistaPrevia(null)}
+            onPrepararPdf={() => descargarPDF(datosVistaPrevia.id || datosVistaPrevia._id)}
+            generandoPdf={generandoReporteId !== null}
+          />
         )}
-        {/* CONTENEDOR OCULTO PARA EL PDF */}
-        <div style={{ position: 'fixed', top: 0, left: '-10000px', zIndex: -1000, opacity: 1, pointerEvents: 'none' }}>
-          {datosReporte && <PlantillaInforme ref={reporteRef} datos={datosReporte} parametros={datosReporte.parametrosInforme} />}
-        </div>
+        {panelPdf && (
+          <DialogoPdfInforme
+            documento={panelPdf}
+            onCerrar={cerrarPanelPdf}
+            onCompartir={compartirPDF}
+            onReintentar={() => descargarPDF(panelPdf.procesoId)}
+            onValidarEnlace={validarAccionPdf}
+            compartiendo={compartiendoPdf}
+            mensaje={mensajePdf}
+            desactualizado={panelPdf.estado === 'listo' && !pdfTieneParametrosVigentes(panelPdf)}
+          />
+        )}
+        {/* El render de captura queda fuera de ancestros con transform/overflow. */}
+        {datosReporte && createPortal(
+          <div aria-hidden="true" style={{ position: 'fixed', top: 0, left: '-10000px', zIndex: -1000, pointerEvents: 'none' }}>
+            <PlantillaInforme ref={reporteRef} datos={datosReporte} parametros={datosReporte.parametrosInforme} usarParametrosVigentes />
+          </div>,
+          document.body,
+        )}
       </div>
     );
   }
@@ -1715,17 +2371,19 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
             <div>
               <h1 className="text-xl md:text-2xl font-black text-slate-900">Editando Proceso N° #{procesoEnEdicion?.numProceso || '-'}</h1>
               <p className="text-xs text-slate-500 font-medium">Modifica los datos del proceso y gestiona la lista de cajas inspeccionadas</p>
+              <p className="mt-1 text-[11px] text-slate-500">Calificación con parámetros vigentes</p>
+              {errorParametrosActuales && <p role="alert" className="mt-1 text-xs text-red-700">{errorParametrosActuales}</p>}
             </div>
           </div>
           <div className="flex items-center gap-3">
             <button onClick={cerrarEdicion} className="px-5 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-full text-xs transition-colors hidden md:block">Cancelar</button>
-            <button onClick={guardarCambiosProceso} className="px-6 py-2.5 bg-[#00A859] hover:bg-[#008f4c] text-white font-bold rounded-full text-xs shadow-md transition-all flex items-center gap-2"><Save className="w-4 h-4" /> <span className="hidden sm:inline">Guardar Todo el Proceso</span></button>
+            <button onClick={guardarCambiosProceso} disabled={guardandoCategoria} className="px-6 py-2.5 bg-[#00A859] hover:bg-[#008f4c] text-white font-bold rounded-full text-xs shadow-md transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"><Save className="w-4 h-4" /> <span className="hidden sm:inline">Guardar Todo el Proceso</span></button>
           </div>
         </div>
         {/* SECCIÓN 1: DATOS GENERALES DEL PROCESO */}
         <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
           <h2 className="text-sm font-extrabold text-slate-800 uppercase tracking-wider mb-4 border-b border-slate-100 pb-2">1. Datos Generales del Proceso</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
             <div><label className="text-xs font-bold text-slate-500 block mb-1">N° Proceso</label><input type="number" value={procesoEnEdicion?.numProceso || ''} onChange={(e) => setProcesoEnEdicion({ ...procesoEnEdicion, numProceso: e.target.value })} className="w-full h-10 border border-slate-300 rounded-xl px-3 font-bold text-sm outline-none focus:border-[#E96008]" /></div>
             <div><label className="text-xs font-bold text-slate-500 block mb-1">Exportadora</label><select value={procesoEnEdicion?.exportadora || ''} onChange={(e) => setProcesoEnEdicion({ ...procesoEnEdicion, exportadora: e.target.value })} className="w-full h-10 border border-slate-300 rounded-xl px-3 font-bold text-xs bg-white outline-none focus:border-[#E96008]">{exportadoras.map((e, idx) => <option key={idx} value={e.nombre || e}>{e.nombre || e}</option>)}</select></div>
             <div>
@@ -1745,6 +2403,27 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
               />
             </div>
             <div><label className="text-xs font-bold text-slate-500 block mb-1">Variedad</label><select value={procesoEnEdicion?.variedad || ''} onChange={(e) => setProcesoEnEdicion({ ...procesoEnEdicion, variedad: e.target.value })} className="w-full h-10 border border-slate-300 rounded-xl px-3 font-bold text-xs bg-white outline-none focus:border-[#E96008]">{variedades.map((v, idx) => <option key={idx} value={v.nombre || v}>{v.nombre || v}</option>)}</select></div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="categoria-proceso-edicion" className="text-xs font-bold text-slate-500 block mb-1">Categoría del proceso</label>
+              <select
+                id="categoria-proceso-edicion"
+                value={categoriaNormalizada(procesoEnEdicion?.categoria)}
+                onChange={e => setProcesoEnEdicion(prev => ({ ...prev, categoria: e.target.value }))}
+                disabled={guardandoCategoria}
+                className="w-full h-10 border border-slate-300 rounded-xl px-3 font-bold text-xs bg-white outline-none focus:border-[#E96008] disabled:opacity-60"
+              >
+                {CATEGORIAS_PROCESO.map(categoria => <option key={categoria} value={categoria}>{categoria}</option>)}
+              </select>
+              <p className="text-[10px] leading-tight text-slate-500">Clasificación comercial, independiente de A1/A2/A3.</p>
+              <button
+                type="button"
+                onClick={guardarCategoriaProceso}
+                disabled={guardandoCategoria || !puedeEditar || categoriaNormalizada(procesoEnEdicion?.categoria) === categoriaPersistida}
+                className="mt-1 flex min-h-8 items-center justify-center gap-1.5 rounded-lg bg-[#EA580C] px-3 py-2 text-[11px] font-bold text-white shadow-sm transition-colors hover:bg-[#C2410C] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 disabled:shadow-none"
+              >
+                {guardandoCategoria ? 'Guardando categoría...' : 'Guardar categoría'}
+              </button>
+            </div>
           </div>
         </div>
         {puedeEditar && procesoEnEdicion?.estado !== 'En curso' && (

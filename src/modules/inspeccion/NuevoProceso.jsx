@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ChevronLeft, Users, Play, AlertTriangle } from 'lucide-react';
-import { API_URL } from '../../config/api.js';
 
+const API_URL = window.location.hostname.includes('goldanda.cl') ? 'https://evap.maq.goldanda.cl' : `http://${window.location.hostname || 'localhost'}:3001`;
 const fechaChile = () => new Intl.DateTimeFormat('es-CL', { timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date()).replaceAll('/', '-');
 const fechaIsoChile = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const fechaProceso = valor => {
@@ -26,7 +26,7 @@ const cajaPreferidaBorrador = procesoId => {
   } catch (_) { return null; }
 };
 
-export default function NuevoProceso({ usuarioActual, exportadoras = [], productores = [], variedades = [], procesosExistentes = [], onIniciarInspeccion, onAbrirMenu }) {
+export default function NuevoProceso({ exportadoras = [], productores = [], variedades = [], procesosExistentes = [], onIniciarInspeccion, onAbrirMenu }) {
   const [fecha] = useState(fechaChile());
   const [verificando, setVerificando] = useState(true);
   const [procesoEnCurso, setProcesoEnCurso] = useState(null);
@@ -39,16 +39,12 @@ export default function NuevoProceso({ usuarioActual, exportadoras = [], product
   const [exportadoraSel, setExportadoraSel] = useState('');
   const [csgSel, setCsgSel] = useState('');
   const [variedadSel, setVariedadSel] = useState('');
+  const [categoriaSel, setCategoriaSel] = useState('');
   const [productorNombre, setProductorNombre] = useState('');
   const [huertoNombre, setHuertoNombre] = useState('');
   const [csgFiltrados, setCsgFiltrados] = useState([]);
   const hideSpinners = '[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none';
   const cajasGuardadasProceso = Number(procesoEnCurso?.cajasGuardadas ?? (Array.isArray(procesoEnCurso?.cajas) ? procesoEnCurso.cajas.length : 0));
-  const maxUsuariosProceso = Number(procesoEnCurso?.maxUsuarios || 3);
-  const usuariosProcesoActivos = Array.isArray(procesoEnCurso?.usuariosProceso) ? procesoEnCurso.usuariosProceso : [];
-  const usuariosActivosProceso = Math.max(Number(procesoEnCurso?.usuariosActivos || 0), usuariosProcesoActivos.length);
-  const usuarioYaEnProceso = usuariosProcesoActivos.some(u => (usuarioActual?.id && Number(u.usuarioId) === Number(usuarioActual.id)) || (usuarioActual?.username && String(u.username || '').toLowerCase() === String(usuarioActual.username).toLowerCase()));
-  const procesoLleno = Boolean(procesoEnCurso && usuariosActivosProceso >= maxUsuariosProceso && !usuarioYaEnProceso);
 
   const cargarEstadoProcesos = async ({ inicial = false } = {}) => {
     if (inicial) setVerificando(true);
@@ -128,20 +124,21 @@ export default function NuevoProceso({ usuarioActual, exportadoras = [], product
     if (e) e.preventDefault();
     const targetNum = procesoEnCurso ? Number(procesoEnCurso.numProceso) : Number(numProceso);
     if (!Number.isInteger(targetNum) || targetNum < 1 || (!procesoEnCurso && esErrorNum)) return alert('Por favor verifica el N° de Proceso.');
-    if (!procesoEnCurso && (!exportadoraSel || !csgSel || !variedadSel)) return alert('Completa Exportadora, CSG y Variedad.');
+    if (!procesoEnCurso && (!exportadoraSel || !csgSel || !variedadSel || !categoriaSel)) return alert('Completa Exportadora, CSG, Variedad y Categoría.');
     setCargando(true);
     try {
       const horaActualStr = new Date().toISOString();
       const finalExportadora = procesoEnCurso ? procesoEnCurso.exportadora : exportadoraSel;
       const finalCsg = procesoEnCurso ? procesoEnCurso.csg : csgSel;
       const finalVariedad = procesoEnCurso ? procesoEnCurso.variedad : variedadSel;
+      const finalCategoria = procesoEnCurso ? (procesoEnCurso.categoria || 'CAT-1') : categoriaSel;
       const finalProductor = procesoEnCurso ? procesoEnCurso.productor : productorNombre;
       const finalHuerto = procesoEnCurso ? procesoEnCurso.huerto : huertoNombre;
       const clientIdColaborativo = obtenerClienteProceso(targetNum);
       const preferredCaja = procesoEnCurso?.id ? cajaPreferidaBorrador(procesoEnCurso.id) : null;
       const response = await fetch(`${API_URL}/api/procesos/colaborativo/iniciar`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ numProceso: targetNum, exportadora: finalExportadora, csg: finalCsg, variedad: finalVariedad, fecha: fechaIsoChile(), horaInicio: horaActualStr, clientId: clientIdColaborativo, preferredCaja, usuarioId: usuarioActual?.id || null, username: usuarioActual?.username || 'Usuario' })
+        body: JSON.stringify({ numProceso: targetNum, exportadora: finalExportadora, csg: finalCsg, variedad: finalVariedad, categoria: finalCategoria, fecha: fechaIsoChile(), horaInicio: horaActualStr, clientId: clientIdColaborativo, preferredCaja })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.success) {
@@ -150,10 +147,10 @@ export default function NuevoProceso({ usuarioActual, exportadoras = [], product
       }
       const cajasPrevias = Array.isArray(data.cajasPrevias) ? data.cajasPrevias : [];
       onIniciarInspeccion({
-        numProceso: String(targetNum), exportadoraSel: finalExportadora, csgSel: finalCsg, variedadSel: finalVariedad,
+        numProceso: String(targetNum), exportadoraSel: finalExportadora, csgSel: finalCsg, variedadSel: finalVariedad, categoria: data.categoria || finalCategoria,
         productorNombre: finalProductor, huertoNombre: finalHuerto, procesoIdBD: data.procesoId,
         nextCajaColaborativa: calcularSiguienteCaja(data), cajasPreviasColaborativas: cajasPrevias,
-        clientIdColaborativo: data.clientId || clientIdColaborativo, usuarioId: usuarioActual?.id || null, username: usuarioActual?.username || 'Usuario',
+        clientIdColaborativo: data.clientId || clientIdColaborativo,
         isColaborativo: true, horaInicioAsignada: procesoEnCurso?.horaInicio || horaActualStr
       });
     } catch (error) {
@@ -205,10 +202,9 @@ export default function NuevoProceso({ usuarioActual, exportadoras = [], product
           <div className="col-span-2"><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-1">Huerto / Prod.</span><span className="text-base font-bold text-slate-800">{procesoEnCurso.huerto || procesoEnCurso.productor}</span></div>
           <div><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-1">Variedad</span><span className="text-base font-bold text-blue-600">{procesoEnCurso.variedad}</span></div>
           <div><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-1">Cajas guardadas</span><span className="text-base font-black text-slate-800">{cajasGuardadasProceso}</span></div>
-          <div><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-1">Usuarios</span><span className={`text-base font-black ${procesoLleno ? 'text-red-600' : 'text-slate-800'}`}>{usuariosActivosProceso}/{maxUsuariosProceso}</span></div>
-          <div className="col-span-2"><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-2">Usuarios en el proceso</span><div className="flex flex-wrap gap-2">{usuariosProcesoActivos.length ? usuariosProcesoActivos.slice(0, maxUsuariosProceso).map((u, i) => <span key={`${u.usuarioId || u.clientId || i}-${i}`} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 shadow-sm"><span className="w-2 h-2 rounded-full bg-emerald-500" />{u.username || 'Usuario'}</span>) : <span className="text-xs text-slate-400 font-medium">Sin nombres disponibles.</span>}</div></div>
+          <div className="col-span-2"><span className="text-xs font-bold text-slate-400 block uppercase tracking-wider mb-1">Categoría del proceso</span><span className="text-base font-black text-[#E96008]">{procesoEnCurso.categoria || 'CAT-1'}</span></div>
         </div>
-        <button onClick={onSubmit} disabled={cargando || descartando || procesoLleno} className="w-full py-4 bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-black rounded-xl shadow-lg shadow-blue-500/30 text-lg transition-all flex items-center justify-center gap-3 active:scale-[0.98] disabled:bg-slate-400 disabled:shadow-none disabled:cursor-not-allowed">{cargando ? 'Conectando...' : procesoLleno ? <><Users className="w-5 h-5" /> Máximo 3 usuarios alcanzado</> : <><Play className="w-5 h-5 fill-white" /> Unirse a inspección</>}</button>
+        <button onClick={onSubmit} disabled={cargando || descartando} className="w-full py-4 bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-black rounded-xl shadow-lg shadow-blue-500/30 text-lg transition-all flex items-center justify-center gap-3 active:scale-[0.98] disabled:bg-slate-400 disabled:shadow-none">{cargando ? 'Conectando...' : <><Play className="w-5 h-5 fill-white" /> Unirse a inspección</>}</button>
         <button type="button" onClick={cancelarProcesoActivo} disabled={cargando || descartando} className="w-full mt-3 py-3.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold rounded-xl text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-45 disabled:cursor-not-allowed"><AlertTriangle className="w-4 h-4" />{descartando ? 'Cancelando proceso...' : 'Cancelar proceso'}</button>
         <p className="text-xs text-slate-400 mt-3 max-w-lg">{cajasGuardadasProceso > 0 ? `Las ${cajasGuardadasProceso} caja${cajasGuardadasProceso === 1 ? '' : 's'} guardada${cajasGuardadasProceso === 1 ? '' : 's'} se conservarán en el historial y el proceso quedará Cancelado.` : 'El proceso vacío se eliminará y podrás iniciar una nueva inspección.'}</p>
       </div>
@@ -229,6 +225,21 @@ export default function NuevoProceso({ usuarioActual, exportadoras = [], product
             <div className="flex flex-col md:flex-row md:items-center"><label className="md:w-36 text-left md:text-right md:pr-6 text-[15px] font-bold text-slate-700">Productor:</label><input type="text" readOnly placeholder="Automático" value={productorNombre} className="flex-1 bg-slate-50 border border-slate-200 rounded-full px-5 py-3 text-sm text-slate-500 cursor-not-allowed font-medium outline-none" /></div>
             <div className="flex flex-col md:flex-row md:items-center"><label className="md:w-36 text-left md:text-right md:pr-6 text-[15px] font-bold text-slate-700">Huerto:</label><input type="text" readOnly placeholder="Automático" value={huertoNombre} className="flex-1 bg-slate-50 border border-slate-200 rounded-full px-5 py-3 text-sm text-slate-500 cursor-not-allowed font-medium outline-none" /></div>
             <div className="flex flex-col md:flex-row md:items-center"><label className="md:w-36 text-left md:text-right md:pr-6 text-[15px] font-bold text-slate-700">Variedad:</label><select required value={variedadSel} onChange={e => setVariedadSel(e.target.value)} className="flex-1 bg-white border border-slate-300 rounded-full px-5 py-3 text-sm text-slate-800 outline-none focus:border-[#E96008] focus:ring-2 focus:ring-orange-100 appearance-none cursor-pointer"><option value="">Seleccionar...</option>{variedades.map((v, i) => <option key={i} value={v.nombre || v}>{v.nombre || v}</option>)}</select></div>
+            <div className="flex flex-col md:flex-row md:items-center">
+              <label htmlFor="categoria-proceso" className="md:w-36 text-left md:text-right md:pr-6 text-[15px] font-bold text-slate-700">Categoría:</label>
+              <select
+                id="categoria-proceso"
+                required
+                value={categoriaSel}
+                onChange={e => setCategoriaSel(e.target.value)}
+                className="flex-1 bg-white border border-slate-300 rounded-full px-5 py-3 text-sm text-slate-800 outline-none focus:border-[#E96008] focus:ring-2 focus:ring-orange-100 appearance-none cursor-pointer"
+              >
+                <option value="">Seleccionar categoría...</option>
+                <option value="CAT-1">CAT-1</option>
+                <option value="CAT 1,5">CAT 1,5</option>
+                <option value="COMERCIAL">COMERCIAL</option>
+              </select>
+            </div>
           </div>
           <div className="pt-6 flex justify-end gap-4 w-full"><button type="submit" disabled={esErrorNum || !numProceso || cargando} className="px-10 py-3.5 disabled:bg-slate-300 text-white font-bold rounded-full shadow-md text-sm transition-colors flex items-center justify-center min-w-[200px] gap-2 bg-[#E96008] hover:bg-[#c74c04]">{cargando ? 'Conectando...' : 'Iniciar evaluación'}</button></div>
         </form>

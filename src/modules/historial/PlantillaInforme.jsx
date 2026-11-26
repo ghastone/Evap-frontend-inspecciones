@@ -1,3 +1,5 @@
+// EVAP v44 - OBSERVACIONES COHERENTES CON EL ESTADO Y LAS SUMATORIAS
+// Conserva los parámetros vigentes de v42 y el PDF móvil de v43.
 import React, { useEffect, useState } from 'react';
 
 import { BarChart, Bar, XAxis, CartesianGrid, ResponsiveContainer } from 'recharts';
@@ -15,13 +17,45 @@ const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
 
 const numeroParametro = valor => {
-  const n = Number(String(valor ?? '').replace(',', '.'));
+  if ((typeof valor !== 'number' && typeof valor !== 'string') || String(valor).trim() === '') return null;
+  const n = Number(String(valor).trim().replace(',', '.'));
   return Number.isFinite(n) ? n : null;
+};
+
+// El historial y el informe verifican el mismo catálogo antes de recalificar.
+// Cero es una tolerancia válida; un límite vacío no equivale a cero.
+export const parametrosCalificacionCompletos = parametros => {
+  if (!Array.isArray(parametros?.calidad) || !Array.isArray(parametros?.condicion)) return false;
+  if (!parametros.calidad.some(p => p?.nombre === SUM_CALIDAD)
+      || !parametros.condicion.some(p => p?.nombre === SUM_CONDICION)) return false;
+  const validarLista = (lista, primeraClave, segundaClave) => lista.every(p => {
+    if (!p || typeof p.nombre !== 'string' || !p.nombre.trim()) return false;
+    const primero = numeroParametro(p[primeraClave]);
+    const segundo = numeroParametro(p[segundaClave]);
+    return primero !== null && segundo !== null && primero >= 0 && segundo <= 100 && primero <= segundo;
+  });
+  return validarLista(parametros.calidad, 'limAB', 'limBC')
+    && validarLista(parametros.condicion, 'lim12', 'lim23');
 };
 
 const nivelPorLimite = (pct, lim1, lim2) => {
   if (lim1 === null || lim2 === null) return 1;
   return pct > lim2 ? 3 : pct > lim1 ? 2 : 1;
+};
+
+// La comparación usa los valores originales. Si 15,01 supera 15, mostrar
+// 15,0 frente a 15,0 ocultaría la causa real de la objeción.
+const formatearPorcentajeObservacion = (valor, limite = null) => {
+  const formato = (numero, decimales) => {
+    let texto = numero.toFixed(decimales);
+    if (decimales > 1) texto = texto.replace(/0+$/, '').replace(/\.$/, '.0');
+    return texto.replace('.', ',');
+  };
+  if (limite === null) return formato(valor, 6);
+  let decimales = 1;
+  while (decimales < 6 && valor > limite && Number(valor.toFixed(decimales)) <= limite) decimales += 1;
+  if (valor > limite && Number(valor.toFixed(decimales)) <= limite) return `> ${formato(limite, 6)}`;
+  return formato(valor, decimales);
 };
 
 // Función para capitalizar la primera letra de cada palabra (Title Case)
@@ -173,6 +207,7 @@ const FotoInforme = ({ titulo, src, posicion = '50% 50%', zoom = 1 }) => (
         <img
           src={src}
           alt={titulo}
+          crossOrigin="anonymous"
           decoding="sync"
           className="absolute inset-0 block w-full h-full object-cover"
           style={{ objectFit: 'cover', objectPosition: posicion, transform: zoom === 1 ? undefined : `scale(${zoom})`, transformOrigin: 'center center', imageRendering: 'auto' }}
@@ -193,25 +228,34 @@ const FotoInforme = ({ titulo, src, posicion = '50% 50%', zoom = 1 }) => (
 
 // ================= PLANTILLA PRINCIPAL =================
 
-const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }, ref) => {
+const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, usarParametrosVigentes = false }, ref) => {
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
   const snapshot = datos?.parametrosSnapshot || datos?.parametros_snapshot || null;
   const tieneSnapshot = !!(snapshot?.calidad?.length || snapshot?.condicion?.length);
+  const tieneParametrosExplicitos = parametrosCalificacionCompletos(parametrosProp);
 
   useEffect(() => {
-    if (tieneSnapshot || parametrosProp) return;
-    fetch(`${API_URL}/api/parametros`)
-      .then(r => r.ok ? r.json() : Promise.reject())
-      .then(data => setParametrosActuales({
-        calidad: Array.isArray(data?.calidad) ? data.calidad : [],
-        condicion: Array.isArray(data?.condicion) ? data.condicion : []
-      }))
-      .catch(() => setParametrosActuales({ calidad: [], condicion: [] }));
-  }, [tieneSnapshot, parametrosProp]);
+    if (tieneParametrosExplicitos || (!usarParametrosVigentes && tieneSnapshot)) return;
+    let vigente = true;
+    const controller = new AbortController();
+    fetch(`${API_URL}/api/parametros`, { cache: 'no-store', signal: controller.signal })
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('No se pudieron consultar los parámetros.')))
+      .then(data => {
+        if (!parametrosCalificacionCompletos(data)) throw new Error('Parámetros de calificación incompletos.');
+        if (vigente) setParametrosActuales({ calidad: data.calidad, condicion: data.condicion });
+      })
+      .catch(error => {
+        if (vigente && error.name !== 'AbortError') setParametrosActuales({ calidad: [], condicion: [] });
+      });
+    return () => { vigente = false; controller.abort(); };
+  }, [tieneSnapshot, tieneParametrosExplicitos, parametrosProp, usarParametrosVigentes]);
 
   if (!datos) return null;
 
-  const parametros = tieneSnapshot ? snapshot : (parametrosProp || parametrosActuales);
+  // Una configuración explícita del historial prevalece sobre la del inicio.
+  // En modo vigente nunca se interpreta el snapshot original como catálogo actual.
+  const parametros = tieneParametrosExplicitos ? parametrosProp
+    : (!usarParametrosVigentes && tieneSnapshot ? snapshot : parametrosActuales);
   const parametrosCalidad = Array.isArray(parametros?.calidad) ? parametros.calidad : [];
   const parametrosCondicion = Array.isArray(parametros?.condicion) ? parametros.condicion : [];
   const defectosCalidad = parametrosCalidad.filter(p => p.nombre && p.nombre !== SUM_CALIDAD);
@@ -280,17 +324,18 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
   const brixCount = { '< 14': { Light: 0, Dark: 0 }, '14 - 16': { Light: 0, Dark: 0 }, '16 - 18': { Light: 0, Dark: 0 }, '> 18': { Light: 0, Dark: 0 } };
 
   cajas.forEach(c => {
+    if (!c) return;
     totalFrutos += parseInt(c.frutos) || 0;
 
     Object.entries(c.defCalidad || {}).forEach(([nombre, cantidad]) => {
-      if (nombre === SUM_CALIDAD) return;
+      if (nombre === SUM_CALIDAD || nombre === SUM_CONDICION) return;
       const v = parseInt(cantidad) || 0;
       totalCal += v;
       acumuladoCal[nombre] = (acumuladoCal[nombre] || 0) + v;
     });
 
     Object.entries(c.defCondicion || {}).forEach(([nombre, cantidad]) => {
-      if (nombre === SUM_CONDICION) return;
+      if (nombre === SUM_CALIDAD || nombre === SUM_CONDICION) return;
       const v = parseInt(cantidad) || 0;
       totalCond += v;
       acumuladoCond[nombre] = (acumuladoCond[nombre] || 0) + v;
@@ -319,9 +364,11 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
   };
 
   let nivelCalidad = 1, nivelCondicion = 1;
-  const parametrosDisponibles = parametrosCalidad.length > 0 && parametrosCondicion.length > 0;
+  const parametrosDisponibles = usarParametrosVigentes
+    ? parametrosCalificacionCompletos(parametros)
+    : parametrosCalidad.length > 0 && parametrosCondicion.length > 0;
 
-  if (totalFrutos && parametrosDisponibles) {
+  if (totalFrutos > 0 && parametrosDisponibles) {
     const limSumCal = getLimitesCalidad(SUM_CALIDAD);
     nivelCalidad = Math.max(nivelCalidad, nivelPorLimite(pCal, limSumCal.lim1, limSumCal.lim2));
     defectosCalidad.forEach(p => {
@@ -342,13 +389,15 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
   const notaGuardada = [datos.nota, datos.estado, datos.nota_estado]
     .map(v => String(v || '').trim().toUpperCase())
     .find(v => /^[ABC][123]$/.test(v));
-  const notaCalculada = totalFrutos && parametrosDisponibles
+  const notaCalculada = totalFrutos > 0 && parametrosDisponibles
     ? `${nivelCalidad === 3 ? 'C' : nivelCalidad === 2 ? 'B' : 'A'}${nivelCondicion}`
     : null;
-  const nota = notaCalculada || notaGuardada || '-';
-  const estado = nota !== '-'
+  const nota = notaCalculada || (usarParametrosVigentes ? null : notaGuardada) || '-';
+  const estadoOperativo = [datos.estado, datos.nota_estado]
+    .find(valor => valor === 'En curso' || valor === 'Cancelado');
+  const estado = estadoOperativo || (nota !== '-'
     ? (nota.includes('C') || nota.includes('3') ? 'Objetado' : 'Aprobado')
-    : (datos.estado === 'Objetado' ? 'Objetado' : 'Aprobado');
+    : (usarParametrosVigentes ? 'Sin evaluación' : (datos.estado === 'Objetado' ? 'Objetado' : 'Aprobado')));
 
   const promLight = countLight ? (sumBrixLight / countLight).toFixed(1).replace('.', ',') : '0,0';
   const promDark = countDark ? (sumBrixDark / countDark).toFixed(1).replace('.', ',') : '0,0';
@@ -375,8 +424,8 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
   ];
 
   // Motivos de calificación: SOLO reglas que efectivamente superan los límites
-  // definidos en el snapshot de Parámetros del proceso (o en Parámetros actuales
-  // cuando no existe snapshot). Nunca se usa un defecto solo por tener incidencia.
+  // definidos en el catálogo utilizado para calcular la nota de este informe.
+  // En Historial son los parámetros vigentes, también para procesos antiguos.
   const nivelNotaCalidad = nota && /^[ABC][123]$/.test(nota)
     ? (nota[0] === 'C' ? 3 : nota[0] === 'B' ? 2 : 1)
     : 1;
@@ -414,16 +463,59 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
     }
 
     if (limite === null || limite === undefined || !(v > limite)) return null;
-    return { label, v, nivel: nivelObjetivo, tipo, limite, exceso: v - limite, textoLimite };
+    return { label, v, nivel: nivelObjetivo, tipo, limite, exceso: v - limite, textoLimite,
+      esSumatoria: label === SUM_CALIDAD || label === SUM_CONDICION };
   };
 
   const candidatosMotivos = [
     ...arrDefCal.map(d => crearMotivoSegunNota(d.label, d.v, d.lim1, d.lim2, 'calidad')),
-    ...arrDefCond.map(d => crearMotivoSegunNota(d.label, d.v, d.lim1, d.lim2, 'condicion'))
+    ...arrDefCond.map(d => crearMotivoSegunNota(d.label, d.v, d.lim1, d.lim2, 'condicion')),
+    crearMotivoSegunNota(SUM_CALIDAD, pCal, getLimitesCalidad(SUM_CALIDAD).lim1, getLimitesCalidad(SUM_CALIDAD).lim2, 'calidad'),
+    crearMotivoSegunNota(SUM_CONDICION, pCond, getLimitesCondicion(SUM_CONDICION).lim1, getLimitesCondicion(SUM_CONDICION).lim2, 'condicion')
   ].filter(Boolean);
 
-  const motivosPrincipales = candidatosMotivos.sort((a, b) => b.exceso - a.exceso || b.v - a.v).slice(0, 2);
+  // Cada eje que reduce la calificación conserva una explicación. Dentro de
+  // ese eje, una sumatoria que determina la nota no desaparece por tener un
+  // exceso menor que varios defectos individuales.
+  const prioridadMotivo = (a, b) => b.nivel - a.nivel
+    || Number(b.esSumatoria) - Number(a.esSumatoria)
+    || b.exceso - a.exceso || b.v - a.v;
+  const motivosOrdenados = [...candidatosMotivos].sort(prioridadMotivo);
+  const motivosPorEje = ['calidad', 'condicion']
+    .map(tipo => motivosOrdenados.find(motivo => motivo.tipo === tipo)).filter(Boolean);
+  const motivosPrincipales = [...motivosPorEje,
+    ...motivosOrdenados.filter(motivo => !motivosPorEje.includes(motivo))]
+    .slice(0, 2).sort(prioridadMotivo);
   const tituloMotivosCalificacion = 'Disminución de calificación por:';
+
+  // No encontrar un motivo NO demuestra conformidad. La conclusión se decide
+  // con el mismo estado/nota del resumen, y exige una evaluación verificable
+  // para declarar un A1 conforme. Una nota guardada sin muestras o sin reglas
+  // completas no satisface esa condición.
+  const evaluacionVerificable = totalFrutos > 0 && !!notaCalculada
+    && parametrosCalificacionCompletos(parametros);
+  const procesoConforme = evaluacionVerificable && estado === 'Aprobado'
+    && nota === 'A1' && candidatosMotivos.length === 0;
+  const notaObservaciones = /^[ABC][123]$/.test(nota) ? ` · ${nota}` : '';
+  let conclusionObservaciones;
+  let detalleConclusion = '';
+  if (estado === 'Objetado') {
+    conclusionObservaciones = `Proceso objetado${notaObservaciones}.`;
+    if (!motivosPrincipales.length) detalleConclusion = 'La calificación indica objeción; faltan datos para detallar la causa.';
+  } else if (estado === 'En curso') {
+    conclusionObservaciones = `Proceso en curso${notaObservaciones} · evaluación parcial.`;
+  } else if (estado === 'Cancelado') {
+    conclusionObservaciones = 'Proceso cancelado.';
+  } else if (!evaluacionVerificable || estado === 'Sin evaluación') {
+    conclusionObservaciones = 'Proceso sin evaluación verificable.';
+    detalleConclusion = 'Se necesitan muestras y parámetros completos para confirmar la conformidad.';
+  } else if (procesoConforme) {
+    conclusionObservaciones = 'Proceso conforme según los parámetros de calidad y condición.';
+  } else {
+    conclusionObservaciones = `Proceso aprobado${notaObservaciones}.`;
+  }
+  const colorConclusion = estado === 'Objetado' ? 'text-rose-700'
+    : procesoConforme ? 'text-emerald-700' : 'text-slate-800';
 
   return (
 
@@ -462,7 +554,7 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
 
         <div className="flex flex-col items-end gap-1">
 
-          <img src="/Logo_goldanda.png" alt="Logo Empresa" crossOrigin="anonymous" className="h-11 object-contain" onError={(e) => { e.target.style.display = 'none'; }} />
+          <img src="/Logo_goldanda.png" alt="Logo Empresa" crossOrigin="anonymous" data-pdf-opcional="true" className="h-11 object-contain" onError={(e) => { e.target.style.display = 'none'; }} />
 
         </div>
 
@@ -700,23 +792,27 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp }
 
           <TituloModulo numero="6" titulo="Observaciones" width="w-[100px]" />
 
-          <div className="bg-orange-50/60 border border-orange-100/80 rounded-lg p-2.5 text-[11px] text-slate-700 flex-1 overflow-hidden flex flex-col justify-start">
-
-            {motivosPrincipales.length > 0 ? (
-              <div className="px-1 text-[10px] leading-[1.35]">
-                <p className="text-slate-800"><span className="font-bold text-orange-800">{tituloMotivosCalificacion}</span>{' '}{motivosPrincipales.map((motivo,idx)=><React.Fragment key={`${motivo.label}-${idx}`}><span className="font-semibold">{motivo.label}</span>{' '}<span className="font-bold text-orange-600">{motivo.v.toFixed(1).replace('.',',')}%</span>{idx<motivosPrincipales.length-1?'; ':'.'}</React.Fragment>)}</p>
-                {resumenObservacionesCajas&&<p className="mt-1 pt-1 border-t border-orange-100 text-slate-800 break-words"><span className="font-bold text-orange-800">Resumen observaciones:</span>{' '}<span className="font-medium">{resumenObservacionesCajas}</span></p>}
-              </div>
-            ) : (
-
-              <div className="text-emerald-700 text-center px-1">
-
-                <p className="font-bold text-[11px] leading-snug">Proceso conforme según normativa de calidad.</p>
-
-              </div>
-
+          <div className="bg-orange-50/60 border border-orange-100/80 rounded-lg p-1 text-[10px] leading-[12px] text-slate-700 flex-1 min-h-0 flex flex-col justify-start">
+            <div className="shrink-0 break-words">
+              <p data-informe-conclusion="true" className={`font-bold ${colorConclusion}`}>{conclusionObservaciones}</p>
+              {detalleConclusion && <p className="text-slate-700">{detalleConclusion}</p>}
+              {motivosPrincipales.length > 0 && (
+                <div aria-label={tituloMotivosCalificacion} data-informe-motivos="true">
+                  {motivosPrincipales.map((motivo, idx) => (
+                    <p key={`${motivo.tipo}-${motivo.label}-${idx}`}>
+                      <span className="font-semibold">{motivo.label}:</span>{' '}
+                      <span className="font-bold text-orange-700">{formatearPorcentajeObservacion(motivo.v, motivo.limite)}%</span>{' '}
+                      <span className="text-slate-700">(límite {formatearPorcentajeObservacion(motivo.limite)}%).</span>
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+            {resumenObservacionesCajas && (
+              <p data-informe-notas-cajas="true" className="mt-0.5 min-h-0 overflow-hidden border-t border-orange-100 text-[9px] leading-[11px] text-slate-700 break-words">
+                <span className="font-bold text-orange-800">Notas de cajas:</span>{' '}{resumenObservacionesCajas}
+              </p>
             )}
-
           </div>
 
         </div>

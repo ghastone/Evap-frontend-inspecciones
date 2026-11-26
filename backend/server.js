@@ -56,6 +56,20 @@ if (process.argv.includes('--verificar-config')) {
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
+// CATEGORIAS COMERCIALES DEL PROCESO - persistentes en PostgreSQL.
+// No representan calificaciones de calidad A1, A2, etc.
+const CATEGORIAS_PROCESO = new Set(['CAT-1', 'CAT 1,5', 'COMERCIAL']);
+function validarCategoriaProceso(valor) {
+  // Las versiones antiguas, que no enviaban categoria, se interpretan CAT-1.
+  const categoria = String(valor ?? 'CAT-1').trim().toUpperCase();
+  if (!CATEGORIAS_PROCESO.has(categoria)) {
+    const error = new Error('La categoria del proceso debe ser CAT-1, CAT 1,5 o COMERCIAL.');
+    error.status = 400;
+    throw error;
+  }
+  return categoria;
+}
+
 const app = express();
 const origenesCors = String(process.env.EVAP_CORS_ORIGENES || '').split(',').map(x => x.trim()).filter(Boolean);
 app.use(cors(origenesCors.length ? {
@@ -732,6 +746,23 @@ pool.connect()
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS parametros_snapshot JSONB;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS foto_light TEXT;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS foto_dark TEXT;');
+      // Categoria del proceso almacenada en la MISMA fila de PostgreSQL que las cajas y el estado.
+      await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS categoria VARCHAR(20);');
+      await client.query(`UPDATE procesos SET categoria='CAT-1'
+        WHERE categoria IS NULL OR BTRIM(categoria) = ''`);
+      await client.query("ALTER TABLE procesos ALTER COLUMN categoria SET DEFAULT 'CAT-1';");
+      await client.query('ALTER TABLE procesos ALTER COLUMN categoria SET NOT NULL;');
+      await client.query(`DO $$ BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'procesos_categoria_valida'
+            AND conrelid = 'public.procesos'::regclass
+        ) THEN
+          ALTER TABLE public.procesos ADD CONSTRAINT procesos_categoria_valida
+            CHECK (categoria IN ('CAT-1', 'CAT 1,5', 'COMERCIAL'));
+        END IF;
+      END $$;`);
+      console.log('✅ Categoria comercial persistente en PostgreSQL verificada.');
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS observacion VARCHAR(60);');
       // Migración aditiva compatible con inspecciones existentes (valores previos NULL).
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS temperatura_pulpa NUMERIC(6,2);');
@@ -1626,7 +1657,7 @@ async function cargarCajasProcesoColaborativo(client, procesoId) {
 app.get('/api/procesos/colaborativo/activos', async (req, res) => {
   try {
     const result = await pool.query(`
-      SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado,
+      SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado, p.categoria,
              p.hora_inicio as "horaInicio", e.nombre as exportadora,
              h.csg, h.productor, h.nombre_huerto as huerto, v.nombre as variedad,
              COUNT(c.id)::int as "cajasGuardadas"
@@ -1652,7 +1683,7 @@ app.get('/api/procesos/colaborativo/activo-detalle', async (req, res) => {
   const client = await pool.connect();
   try {
     const result = await client.query(`
-      SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado,
+      SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado, p.categoria,
              p.hora_inicio as "horaInicio", p.parametros_snapshot as "parametrosSnapshot",
              e.nombre as exportadora, h.csg, h.productor, h.nombre_huerto as huerto, v.nombre as variedad
       FROM procesos p
@@ -1677,12 +1708,12 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { numProceso, exportadora, csg, variedad, fecha, horaInicio, clientId, preferredCaja, usuarioId, username } = req.body || {};
+    const { numProceso, exportadora, csg, variedad, categoria, fecha, horaInicio, clientId, preferredCaja, usuarioId, username } = req.body || {};
     const numero = Number(numProceso);
     if (!Number.isInteger(numero) || numero < 1) throw new Error('El número de proceso no es válido.');
     await client.query('SELECT pg_advisory_xact_lock($1)', [20261008]);
     const activos = await client.query(`
-      SELECT p.id, p.num_proceso as "numProceso", p.estado,
+      SELECT p.id, p.num_proceso as "numProceso", p.estado, p.categoria,
              (SELECT COUNT(*)::int FROM cajas c WHERE c.proceso_id = p.id) as "cajasGuardadas"
       FROM procesos p
       WHERE p.estado = 'En curso'
@@ -1693,7 +1724,7 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
       const error = new Error('Se detectó más de un proceso En curso. Deben regularizarse antes de continuar.');
       error.status = 409; error.code = 'MULTIPLES_PROCESOS_ACTIVOS'; throw error;
     }
-    let procesoId, esUnion = false;
+    let procesoId, esUnion = false, categoriaRegistrada = 'CAT-1';
     const activo = activos.rows[0] || null;
     if (activo) {
       if (Number(activo.numProceso) !== numero) {
@@ -1701,6 +1732,7 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
         error.status = 409; error.code = 'PROCESO_ACTIVO'; error.procesoActivo = activo; throw error;
       }
       procesoId = activo.id;
+      categoriaRegistrada = activo.categoria; // Al unirse no modificar categoria del proceso.
       esUnion = true;
     } else {
       const historial = await client.query('SELECT id, estado FROM procesos WHERE num_proceso = $1 ORDER BY id DESC LIMIT 1', [numero]);
@@ -1716,12 +1748,17 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
       if (!varRes.rows.length) throw new Error(`La variedad "${variedad}" no existe.`);
       if (!huertoRes.rows.length) throw new Error(`El huerto con CSG "${csg}" no existe.`);
       const parametrosSnapshot = await obtenerParametros(client);
+      const categoriaNueva = validarCategoriaProceso(categoria);
       const insertRes = await client.query(`
-        INSERT INTO procesos (num_proceso, exportadora_id, huerto_id, variedad_id, estado, hora_inicio, fecha, parametros_snapshot)
-        VALUES ($1, $2, $3, $4, 'En curso', $5, $6, $7::jsonb) RETURNING id
+        INSERT INTO procesos
+          (num_proceso, exportadora_id, huerto_id, variedad_id, estado, hora_inicio,
+           fecha, parametros_snapshot, categoria)
+        VALUES ($1, $2, $3, $4, 'En curso', $5, $6, $7::jsonb, $8)
+        RETURNING id, categoria
       `, [numero, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
-        horaInicio || new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot)]);
+        horaInicio || new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), categoriaNueva]);
       procesoId = insertRes.rows[0].id;
+      categoriaRegistrada = insertRes.rows[0].categoria;
     }
     const cajasNumRes = await client.query('SELECT num_caja FROM cajas WHERE proceso_id = $1 ORDER BY num_caja', [procesoId]);
     const numerosGuardados = cajasNumRes.rows.map(r => Number(r.num_caja));
@@ -1739,7 +1776,7 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
     const cajasPrevias = await cargarCajasProcesoColaborativo(client, procesoId);
     const usuariosProceso = obtenerParticipantesProceso(procesoId);
     await client.query('COMMIT');
-    res.json({ success: true, procesoId, clientId: idCliente, nextCaja, nextCajaVisual,
+    res.json({ success: true, procesoId, categoria: categoriaRegistrada, clientId: idCliente, nextCaja, nextCajaVisual,
       cajasPrevias, esUnion, usuariosProceso, usuariosEnProceso: usuariosProceso.length,
       maxUsuarios: MAX_USUARIOS_PROCESO, mensaje: esUnion ? 'Te uniste al proceso exitosamente' : 'Proceso creado' });
   } catch (error) {
@@ -1751,7 +1788,7 @@ app.get('/api/procesos/colaborativo/:id/estado', async (req, res) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'Proceso no válido.' });
-    const proceso = await pool.query(`SELECT estado, (foto_light IS NOT NULL) as "fotoLight",
+    const proceso = await pool.query(`SELECT estado, categoria, (foto_light IS NOT NULL) as "fotoLight",
       (foto_dark IS NOT NULL) as "fotoDark", (SELECT COUNT(*)::int FROM cajas c WHERE c.proceso_id = procesos.id) as "cajasGuardadas"
       FROM procesos WHERE id = $1`, [id]);
     if (!proceso.rows.length) return res.status(404).json({ error: 'El proceso ya no existe.', estado: 'Eliminado' });
@@ -1759,7 +1796,7 @@ app.get('/api/procesos/colaborativo/:id/estado', async (req, res) => {
     const otrosInspectoresActivos = obtenerSesionesActivasProceso(id, req.query.clientId).length;
     const inspectoresActivos = Math.max(1, sesiones.length);
     const usuariosProceso = obtenerParticipantesProceso(id);
-    res.json({ success: true, estado: proceso.rows[0].estado, otrosInspectoresActivos, inspectoresActivos,
+    res.json({ success: true, estado: proceso.rows[0].estado, categoria: proceso.rows[0].categoria, otrosInspectoresActivos, inspectoresActivos,
       usuariosEnProceso: Math.max(1, usuariosProceso.length), usuariosProceso, maxUsuarios: MAX_USUARIOS_PROCESO,
       cajasGuardadas: Number(proceso.rows[0].cajasGuardadas) || 0,
       fotoLight: Boolean(proceso.rows[0].fotoLight), fotoDark: Boolean(proceso.rows[0].fotoDark) });
@@ -2020,7 +2057,7 @@ app.post('/api/inspecciones', async (req, res) => {
   try {
     await client.query('BEGIN');
     const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin,
-      fecha, fotoLight, fotoDark, usuarioId, username } = req.body;
+      fecha, fotoLight, fotoDark, usuarioId, username, categoria } = req.body;
     if (!fotoLight || !fotoDark) throw new Error('Debes ingresar las fotografías de embalaje Light y Dark antes de finalizar.');
     const expRes = await client.query('SELECT id FROM exportadoras WHERE nombre = $1', [exportadora]);
     if (expRes.rows.length === 0) throw new Error(`La exportadora "${exportadora}" no existe.`);
@@ -2029,15 +2066,16 @@ app.post('/api/inspecciones', async (req, res) => {
     const huertoRes = await client.query('SELECT id FROM huertos WHERE csg = $1', [csg]);
     if (huertoRes.rows.length === 0) throw new Error(`El huerto con CSG "${csg}" no existe.`);
     const parametrosSnapshot = await obtenerParametros(client);
+    const categoriaNueva = validarCategoriaProceso(categoria);
     const procRes = await client.query(`
       INSERT INTO procesos (
         num_proceso, exportadora_id, huerto_id, variedad_id, estado,
-        hora_inicio, hora_fin, fecha, parametros_snapshot, foto_light, foto_dark
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)
-      RETURNING id
+        hora_inicio, hora_fin, fecha, parametros_snapshot, foto_light, foto_dark, categoria
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12)
+      RETURNING id, categoria
     `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id,
       varRes.rows[0].id, estado || 'Aprobado', horaInicio || null,
-      horaFin || null, fecha || null, JSON.stringify(parametrosSnapshot), fotoLight, fotoDark]);
+      horaFin || null, fecha || null, JSON.stringify(parametrosSnapshot), fotoLight, fotoDark, categoriaNueva]);
     const procesoId = procRes.rows[0].id;
     for (const caja of cajas) {
       const frutosVal = caja.frutos === '' ? 0 : caja.frutos;
@@ -2055,7 +2093,7 @@ app.post('/api/inspecciones', async (req, res) => {
     }
     await reasociarTemperaturasPorProceso(client, procesoId);
     await client.query('COMMIT');
-    res.json({ success: true, procesoId });
+    res.json({ success: true, procesoId, categoria: procRes.rows[0].categoria });
   } catch (error) {
     await client.query('ROLLBACK');
     res.status(error.status || 500).json({ error: error.message || 'Error de base de datos' });
@@ -2066,7 +2104,7 @@ app.get('/api/inspecciones', async (req, res) => {
     const parametrosActuales = await obtenerParametros();
     const tiposActuales = crearMapaTipos(parametrosActuales);
     const procRes = await pool.query(`
-      SELECT p.id, p.fecha, p.num_proceso as "numProceso", p.estado,
+      SELECT p.id, p.fecha, p.num_proceso as "numProceso", p.estado, p.categoria,
         p.hora_inicio as "horaInicio", p.hora_fin as "horaFin",
         p.parametros_snapshot as "parametrosSnapshot",
         e.nombre as exportadora, h.csg, h.productor,
@@ -2077,7 +2115,7 @@ app.get('/api/inspecciones', async (req, res) => {
       JOIN variedades v ON p.variedad_id = v.id
       ORDER BY p.id ASC
     `);
-    const procesos = procRes.rows;
+    const procesos = procRes.rows; // PostgreSQL es la fuente unica de categoria.
     if (!procesos.length) return res.json([]);
     const procIds = procesos.map(p => p.id);
     const cajasRes = await pool.query(`
@@ -2123,12 +2161,47 @@ app.get('/api/inspecciones', async (req, res) => {
     res.status(500).json({ error: 'Error al obtener inspecciones' });
   }
 });
+// Solo cambia la categoría comercial del proceso. No elimina ni vuelve a crear
+// cajas, defectos, fotografías o relaciones con temperaturas.
+// Reutiliza la sesión/permiso editar_informes que usa el historial de EVAP.
+app.patch('/api/procesos/:id/categoria', autorizarEditarFotosInforme, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'El identificador de proceso no es válido.' });
+    }
+    if (typeof req.body?.categoria !== 'string') {
+      return res.status(400).json({ error: 'Debes indicar una categoría válida.' });
+    }
+    const categoria = validarCategoriaProceso(req.body.categoria);
+    const actualizado = await pool.query(`
+      UPDATE procesos
+      SET categoria = $1
+      WHERE id = $2 AND estado <> 'En curso'
+      RETURNING id, num_proceso AS "numProceso", categoria, estado
+    `, [categoria, id]);
+    if (actualizado.rows.length) {
+      return res.json({ success: true, ...actualizado.rows[0] });
+    }
+    const encontrado = await pool.query('SELECT estado FROM procesos WHERE id = $1', [id]);
+    if (!encontrado.rows.length) {
+      return res.status(404).json({ error: 'El proceso ya no existe.' });
+    }
+    return res.status(409).json({ error: 'No puedes cambiar la categoría de un proceso En curso desde el historial.' });
+  } catch (error) {
+    console.error('[EVAP] Error actualizando categoría de proceso:', error);
+    res.status(error.status || 500).json({ error: error.message || 'No se pudo actualizar la categoría.' });
+  }
+});
+
 app.put('/api/inspecciones/:id', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const procesoId = req.params.id;
     const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin, fecha } = req.body;
+    const categoriaEnviada = Object.prototype.hasOwnProperty.call(req.body || {}, 'categoria')
+      ? validarCategoriaProceso(req.body.categoria) : null;
     if (numProceso && exportadora && csg && variedad) {
       const expRes = await client.query('SELECT id FROM exportadoras WHERE nombre = $1', [exportadora]);
       const varRes = await client.query('SELECT id FROM variedades WHERE nombre = $1', [variedad]);
@@ -2137,10 +2210,11 @@ app.put('/api/inspecciones/:id', async (req, res) => {
         UPDATE procesos SET num_proceso = $1, exportadora_id = $2,
           huerto_id = $3, variedad_id = $4, estado = $5,
           hora_inicio = COALESCE($7, hora_inicio), hora_fin = COALESCE($8, hora_fin),
-          fecha = COALESCE($9, fecha)
+          fecha = COALESCE($9, fecha),
+          categoria = COALESCE($10::varchar, categoria)
         WHERE id = $6
       `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
-        estado || 'Aprobado', procesoId, horaInicio || null, horaFin || null, fecha || null]);
+        estado || 'Aprobado', procesoId, horaInicio || null, horaFin || null, fecha || null, categoriaEnviada]);
     }
     await client.query('DELETE FROM caja_defectos WHERE caja_id IN (SELECT id FROM cajas WHERE proceso_id = $1)', [procesoId]);
     await client.query('DELETE FROM cajas WHERE proceso_id = $1', [procesoId]);
@@ -2160,7 +2234,7 @@ app.put('/api/inspecciones/:id', async (req, res) => {
     res.json({ success: true, message: 'Proceso actualizado correctamente' });
   } catch (error) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: error.message });
+    res.status(error.status || 500).json({ error: error.message });
   } finally { client.release(); }
 });
 app.delete('/api/inspecciones/:id', async (req, res) => {
@@ -2189,7 +2263,7 @@ app.delete('/api/inspecciones/:id', async (req, res) => {
 app.get('/api/procesos/:id/informe', async (req, res) => {
   try {
     const result = await pool.query(`
-      SELECT p.id AS proceso_id, p.num_proceso as "numProceso", p.fecha,
+      SELECT p.id AS proceso_id, p.num_proceso as "numProceso", p.fecha, p.categoria,
         p.hora_inicio as "horaInicio", p.hora_fin as "horaFin",
         h.nombre_huerto AS huerto, h.productor, h.csg,
         e.nombre AS exportadora, v.nombre as variedad,

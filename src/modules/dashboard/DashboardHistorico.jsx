@@ -1,7 +1,146 @@
+// EVAP v47 - HISTÓRICO CON FILTRO POR HUERTO Y DISTRIBUCIÓN DE SÓLIDOS SOLUBLES
 import React, { useState, useEffect, useRef } from 'react';
-import { ResponsiveContainer, LineChart, ComposedChart, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ReferenceLine, ReferenceArea } from 'recharts';
-import { Menu, X, BarChart3, Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
-import { API_URL } from '../../config/api.js';
+import { ResponsiveContainer, LineChart, ComposedChart, BarChart, Bar, Line, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ReferenceLine, ReferenceArea } from 'recharts';
+import { Menu, X, BarChart3, Calendar, ChevronLeft, ChevronRight, ChevronDown } from 'lucide-react';
+// Categoría comercial de proceso: NO es la calificación A1/A2/A3.
+// Los procesos anteriores a esta función se consideran CAT-1.
+const CATEGORIAS_PROCESO = ['CAT-1', 'CAT 1,5', 'COMERCIAL'];
+const categoriaComercial = proceso => String(proceso?.categoria || 'CAT-1').trim().toUpperCase();
+// El filtro comercial admite una, dos o las tres categorías sin modificar la calificación.
+const categoriasValidas = seleccion => {
+  const elegidas = Array.isArray(seleccion) ? seleccion : [];
+  const validas = CATEGORIAS_PROCESO.filter(categoria => elegidas.includes(categoria));
+  return validas.length ? validas : ['CAT-1'];
+};
+const coincideCategoriaComercial = (proceso, categoriasSeleccionadas) =>
+  categoriasSeleccionadas.includes(categoriaComercial(proceso));
+
+// El CSG distingue huertos homónimos y se conserva como texto (incluidos ceros iniciales).
+const obtenerHuertoProceso = proceso => {
+  const csg = String(proceso?.csg ?? '').trim();
+  const nombre = String(proceso?.huerto ?? '').trim();
+  return {
+    clave: csg ? `csg:${csg}` : nombre ? `nombre:${nombre}` : 'sin-huerto',
+    nombre,
+    csg,
+    etiqueta: `${nombre || 'Sin huerto registrado'}${csg ? ` · CSG ${csg}` : ''}`
+  };
+};
+const coincideHuerto = (proceso, filtroHuerto) =>
+  !filtroHuerto || obtenerHuertoProceso(proceso).clave === filtroHuerto;
+const obtenerOpcionesHuertos = procesos => {
+  const huertos = new Map();
+  procesos.forEach(proceso => {
+    const huerto = obtenerHuertoProceso(proceso);
+    const anterior = huertos.get(huerto.clave);
+    if (!anterior || (!anterior.nombre && huerto.nombre)) huertos.set(huerto.clave, huerto);
+  });
+  return [...huertos.values()].sort((a, b) => a.etiqueta.localeCompare(b.etiqueta, 'es', { numeric: true }));
+};
+
+// Selector independiente y reutilizable en cada dashboard (sin nuevos archivos/imports).
+function FiltroCategoriasProceso({ seleccionadas, onChange, compacto = false }) {
+  const [abierto, setAbierto] = useState(false);
+  const contenedorRef = useRef(null);
+
+  useEffect(() => {
+    if (!abierto) return;
+    const cerrarFuera = evento => {
+      if (!contenedorRef.current?.contains(evento.target)) setAbierto(false);
+    };
+    const cerrarEscape = evento => {
+      if (evento.key === 'Escape') setAbierto(false);
+    };
+    document.addEventListener('pointerdown', cerrarFuera);
+    document.addEventListener('keydown', cerrarEscape);
+    return () => {
+      document.removeEventListener('pointerdown', cerrarFuera);
+      document.removeEventListener('keydown', cerrarEscape);
+    };
+  }, [abierto]);
+
+  const alternar = categoria => {
+    const nuevas = seleccionadas.includes(categoria)
+      ? seleccionadas.filter(valor => valor !== categoria)
+      : [...seleccionadas, categoria];
+    // Nunca dejar el tablero sin categorías seleccionadas.
+    if (!nuevas.length) return;
+    onChange(categoriasValidas(nuevas));
+  };
+  const descripcion = seleccionadas.length === CATEGORIAS_PROCESO.length
+    ? 'Todas las categorías'
+    : seleccionadas.join(' + ');
+
+  return (
+    <div
+      ref={contenedorRef}
+      className={`relative flex flex-col gap-1 ${compacto ? 'w-full sm:w-[185px]' : 'w-full md:w-[215px] md:ml-auto'}`}
+    >
+      <span className="text-[10px] font-bold text-[#64748b] uppercase tracking-wider">
+        Categoría del proceso
+      </span>
+      <button
+        type="button"
+        aria-label={`Filtrar por categorías del proceso: ${descripcion}`}
+        aria-expanded={abierto}
+        aria-haspopup="true"
+        onClick={() => setAbierto(valor => !valor)}
+        title={descripcion}
+        className={`w-full ${compacto ? 'h-[36px] rounded-lg text-[11px]' : 'h-[42px] rounded-xl text-[13px]'} flex items-center gap-2 justify-between border border-slate-200 bg-white px-3 font-bold text-[#0f172a] shadow-sm outline-none focus:border-[#EA580C] focus:ring-2 focus:ring-orange-100`}
+      >
+        <span className="min-w-0 truncate text-left">{descripcion}</span>
+        <ChevronDown className={`w-4 h-4 shrink-0 text-slate-500 transition-transform ${abierto ? 'rotate-180' : ''}`} />
+      </button>
+      {abierto && (
+        <div
+          role="group"
+          aria-label="Seleccionar una o varias categorías de proceso"
+          className="absolute top-full left-0 z-[100] mt-2 w-[252px] max-w-[90vw] rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl"
+        >
+          <p className="mb-2 px-1 text-[11px] text-slate-500">
+            Selecciona una o varias categorías
+          </p>
+          {CATEGORIAS_PROCESO.map(categoria => {
+            const marcada = seleccionadas.includes(categoria);
+            const ultima = marcada && seleccionadas.length === 1;
+            return (
+              <label
+                key={categoria}
+                className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[12px] font-semibold transition-colors ${marcada ? 'bg-orange-50 text-slate-900' : 'text-slate-700 hover:bg-slate-50'} ${ultima ? 'cursor-default' : 'cursor-pointer'}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={marcada}
+                  disabled={ultima}
+                  onChange={() => alternar(categoria)}
+                  className="h-4 w-4 rounded border-slate-300 accent-[#EA580C]"
+                />
+                {categoria}
+              </label>
+            );
+          })}
+          <div className="mt-2 flex gap-2 border-t border-slate-100 pt-2">
+            <button
+              type="button"
+              onClick={() => { onChange([...CATEGORIAS_PROCESO]); setAbierto(false); }}
+              className="flex-1 rounded-lg bg-[#FFF7ED] px-2 py-2 text-[11px] font-bold text-[#C2410C] hover:bg-orange-100"
+            >
+              Todas
+            </button>
+            <button
+              type="button"
+              onClick={() => { onChange(['CAT-1']); setAbierto(false); }}
+              className="flex-1 rounded-lg bg-slate-100 px-2 py-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+            >
+              Solo CAT-1
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const useCountUp = (endValue, duration = 1000, decimals = 0) => {
   const [count, setCount] = useState(0);
   useEffect(() => {
@@ -69,13 +208,13 @@ const customStyles = `
     background: transparent;
   }
   .auto-scroll-list::-webkit-scrollbar-thumb {
-    background-color: rgba(148, 163, 184, 0.15);
+    background-color: rgba(148, 163, 184, 0.15); 
     border-radius: 10px;
     transition: background-color 0.3s ease;
   }
   .auto-scroll-list:hover::-webkit-scrollbar-thumb,
   .auto-scroll-list:active::-webkit-scrollbar-thumb {
-    background-color: rgba(148, 163, 184, 0.8);
+    background-color: rgba(148, 163, 184, 0.8); 
   }
   @keyframes fadeInUp {
     0% { opacity: 0; transform: translateY(22px) scale(.985); }
@@ -104,9 +243,18 @@ const customStyles = `
   @media (max-width: 767px) {
     .kpi-card:hover, .animated-card:hover { transform: none; }
   }
+  .historico-brix-etiqueta-doble { display: none; }
+  @media (max-width: 479px) {
+    .historico-brix-etiqueta-completa { font-size: 10px; }
+  }
+  @media (max-width: 359px) {
+    .historico-brix-etiqueta-completa { display: none; }
+    .historico-brix-etiqueta-doble { display: inline; }
+  }
   @media (min-width: 1800px) {
     .kpi-card { min-height: 108px !important; height: 108px !important; }
   }
+
 `;
 // === HELPER: Obtener fecha de hoy ===
 const getHoyStr = () => {
@@ -122,6 +270,19 @@ const getISOWeek = (dateString) => {
   const week1 = new Date(date.getFullYear(), 0, 4);
   return 1 + Math.round(((date.getTime() - week1.getTime()) / 86400000 - 3 + (week1.getDay() + 6) % 7) / 7);
 };
+// Devuelve los 7 días (lunes a domingo) de la semana ISO indicada.
+// Se usa mediodía local para evitar desplazamientos por cambios de huso horario.
+const getDiasSemanaISO = fechaISO => {
+  const lunes = new Date(`${fechaISO}T12:00:00`);
+  if (Number.isNaN(lunes.getTime())) return [];
+  lunes.setDate(lunes.getDate() - ((lunes.getDay() + 6) % 7));
+  return Array.from({ length: 7 }, (_, indice) => {
+    const dia = new Date(lunes);
+    dia.setDate(lunes.getDate() + indice);
+    return `${dia.getFullYear()}-${String(dia.getMonth() + 1).padStart(2, '0')}-${String(dia.getDate()).padStart(2, '0')}`;
+  });
+};
+const NOMBRES_DIAS_SEMANA = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
 const getLocalYYYYMMDD = (fechaVal) => {
   if (!fechaVal) return '';
   if (typeof fechaVal === 'string') {
@@ -144,34 +305,9 @@ const getLocalYYYYMMDD = (fechaVal) => {
 };
 const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
-// Identidad de planta; las direcciones de consulta solo se obtienen de API_URL.
-const PLANTAS_HISTORICO = Object.freeze({ MAQ: 'Maquehua', ROS: 'Rosario' });
-const PLANTA_POR_HOST = Object.freeze({
-  'evap.maq.goldanda.cl': 'MAQ',
-  '192.168.0.10': 'MAQ',
-  'evap.ros.goldanda.cl': 'ROS',
-  '192.168.10.10': 'ROS'
-});
-const validarPlantaHistorico = datos => {
-  const plantaId = String(datos?.plantaId || '').trim().toUpperCase();
-  if (!Object.prototype.hasOwnProperty.call(PLANTAS_HISTORICO, plantaId)) {
-    throw new Error('El backend no informó una planta válida (MAQ o ROS). Revisa /api/planta.');
-  }
-  const plantaNombre = PLANTAS_HISTORICO[plantaId];
-  const nombreRecibido = String(datos?.plantaNombre || '').trim();
-  if (nombreRecibido && nombreRecibido.toLowerCase() !== plantaNombre.toLowerCase()) {
-    throw new Error('El identificador y el nombre de planta no coinciden. Revisa /api/planta.');
-  }
-  for (const valor of [window.location.hostname, new URL(API_URL).hostname]) {
-    const host = String(valor || '').toLowerCase().replace(/\.$/, '');
-    const esperada = Object.prototype.hasOwnProperty.call(PLANTA_POR_HOST, host) ? PLANTA_POR_HOST[host] : null;
-    if (esperada && esperada !== plantaId) {
-      throw new Error(`Esta dirección corresponde a ${PLANTAS_HISTORICO[esperada]}, pero el backend informa ${plantaNombre}. Revisa el proxy y PLANTA_ID.`);
-    }
-  }
-  // En localhost se usa la identidad declarada por el backend, sin suponer una planta.
-  return { plantaId, plantaNombre };
-};
+const API_URL = window.location.hostname.includes('goldanda.cl')
+  ? 'https://evap.maq.goldanda.cl'
+  : `http://${window.location.hostname || 'localhost'}:3001`;
 const numeroParametro = valor => {
   const n = Number(String(valor ?? '').replace(',', '.'));
   return Number.isFinite(n) ? n : null;
@@ -334,9 +470,9 @@ const CustomDatePicker = ({ dateStr, minDateStr, maxDateStr, onChange, diasConPr
 const GaugeCard = ({ title, value, objText, colors, thresholds, labels, invertedLogic = false }) => {
   const anim = useCountUp(value, 1000, 1);
   const colorGradients = {
-    '#ef4444': { start: '#ef4444', end: '#dc2626' },
-    '#f59e0b': { start: '#f59e0b', end: '#d97706' },
-    '#10b981': { start: '#10b981', end: '#059669' }
+    '#ef4444': { start: '#ef4444', end: '#dc2626' }, 
+    '#f59e0b': { start: '#f59e0b', end: '#d97706' }, 
+    '#10b981': { start: '#10b981', end: '#059669' }  
   };
   const gradId1 = `grad-${title.replace(/\s+/g, '')}-1`;
   const gradId2 = `grad-${title.replace(/\s+/g, '')}-2`;
@@ -435,6 +571,7 @@ const PuntoEvolucion = ({ cx, cy, value, color, labelColor, seleccionado = false
     </g>
   );
 };
+
 const redondearPasoSuperior = (valor, paso = 0.5) => {
   const num = Number(valor) || 0;
   if (num <= 0) return paso;
@@ -445,7 +582,7 @@ const ticksPorDominio = (maximo, paso = 0.5) => {
   const total = Math.round(max / paso);
   return Array.from({ length: total + 1 }, (_, i) => Number((i * paso).toFixed(1)));
 };
-const TooltipEvolucionDefectos = ({ active, payload, label, seriesMap, semanaPico }) => {
+const TooltipEvolucionDefectos = ({ active, payload, label, seriesMap, semanaPico, vistaDiaria = false }) => {
   if (!active || !payload || !payload.length) return null;
   const unicos = new Map();
   payload
@@ -476,7 +613,7 @@ const TooltipEvolucionDefectos = ({ active, payload, label, seriesMap, semanaPic
       }}
     >
       <div style={{ fontSize: 12, fontWeight: 800, color: '#334155', marginBottom: 8 }}>
-        {`Detalle ${label}${semanaPico === label ? ' (Semana Pico)' : ''}`}
+        {`Detalle ${payload?.[0]?.payload?.etiquetaCompleta || label}${semanaPico === label ? (vistaDiaria ? ' (Día pico)' : ' (Semana pico)') : ''}`}
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         {filas.map(fila => (
@@ -516,6 +653,7 @@ const ChipSerieDefecto = ({ item, activo, visible, onToggle, onHoverStart, onHov
     <span className="text-[9px] sm:text-[9.5px] xl:text-[10px] font-black whitespace-nowrap truncate" style={{ color: '#0F172A' }}>{item.nombre}</span>
   </div>
 );
+
 const normalizarDefectoGrafico = texto => String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 const valorDefectoSeleccionado = (met, tipo) => {
   const todos = { ...(met?.agregadoCal || {}), ...(met?.agregadoCond || {}) };
@@ -543,20 +681,105 @@ const BarraDefecto = ({ nombre, pct, colorClass }) => {
     </div>
   );
 };
+// Cada caja aporta una medición. La distribución se calcula por color sobre
+// todas las cajas de los procesos filtrados, igual que en el resumen diario.
+const calcularDistribucionBrix = (procesos = []) => {
+  const rangos = ['<14', '14-16', '16-18', '>18'];
+  const conteos = rangos.map(rango => ({ rango, Light: 0, Dark: 0 }));
+  const totales = { Light: 0, Dark: 0 };
+  (Array.isArray(procesos) ? procesos : []).forEach(proceso => {
+    const cajas = Array.isArray(proceso?.cajas) ? proceso.cajas : [];
+    cajas.forEach(caja => {
+      const valor = caja?.brix;
+      if (typeof valor !== 'number' && typeof valor !== 'string') return;
+      const brix = Number(String(valor).trim().replace(',', '.'));
+      if (!Number.isFinite(brix) || brix <= 0) return;
+      const colorGuardado = String(caja?.color || '').trim().toLowerCase();
+      const color = colorGuardado === 'light' ? 'Light' : colorGuardado === 'dark' ? 'Dark' : null;
+      if (!color) return;
+      // 14 pertenece a 14-16; 16 y 18 pertenecen a 16-18.
+      const indice = brix < 14 ? 0 : brix < 16 ? 1 : brix <= 18 ? 2 : 3;
+      conteos[indice][color]++;
+      totales[color]++;
+    });
+  });
+  return {
+    totalLight: totales.Light,
+    totalDark: totales.Dark,
+    datos: conteos.map(({ rango, Light, Dark }) => ({
+      rango,
+      Light: totales.Light ? (Light / totales.Light) * 100 : null,
+      Dark: totales.Dark ? (Dark / totales.Dark) * 100 : null
+    }))
+  };
+};
+const renderEtiquetaBrixHistorico = ({ x, y, width, value }) => {
+  if (value == null || !Number.isFinite(Number(value)) || Number(value) <= 0) return null;
+  const cx = x + width / 2, cy = y - 5;
+  return <text x={cx} y={cy} fill="#0f172a" textAnchor="start" fontSize={11.6} fontWeight="bold" transform={`rotate(-90 ${cx} ${cy})`}>{`${Number(value).toFixed(1)}%`}</text>;
+};
+const renderEjeBrixHistorico = ({ x, y, payload }) => (
+  <g transform={`translate(${x},${y})`} fill="#475569" textAnchor="middle" fontWeight={600}>
+    <text className="historico-brix-etiqueta-completa" x={0} y={20} fontSize={12.7}>{`${payload.value}°Brix`}</text>
+    <g className="historico-brix-etiqueta-doble" fontSize={10}>
+      <text x={0} y={12}>{payload.value}</text>
+      <text x={0} y={25}>°Brix</text>
+    </g>
+  </g>
+);
+const GraficoDistribucionBrix = ({ distribucion }) => {
+  const hayMediciones = distribucion.totalLight + distribucion.totalDark > 0;
+  return (
+    <div className="animated-card animate-fade-in delay-3 col-span-12 xl:col-span-4 min-w-0 bg-white border border-slate-100 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col">
+      <h3 className="text-[14px] font-bold text-[#0f172a] mb-2 text-left uppercase tracking-wider">DISTRIBUCIÓN DE SÓLIDOS SOLUBLES</h3>
+      <div className="flex justify-center gap-6 mb-2 mt-1">
+        <div className="flex items-center gap-1.5" title={`${distribucion.totalLight} mediciones LIGHT`}><div className="w-2.5 h-2.5 bg-[#D06C79] rounded-sm" /><span className="text-[12px] text-[#64748b] font-medium uppercase">Light</span></div>
+        <div className="flex items-center gap-1.5" title={`${distribucion.totalDark} mediciones DARK`}><div className="w-2.5 h-2.5 bg-[#7A1F3D] rounded-sm" /><span className="text-[12px] text-[#64748b] font-medium uppercase">Dark</span></div>
+      </div>
+      {hayMediciones ? (
+        <div className="h-[244px] w-full min-w-0 mt-auto" role="img" aria-label={`Distribución de sólidos solubles: ${distribucion.totalLight} mediciones LIGHT y ${distribucion.totalDark} mediciones DARK. Porcentajes calculados por separado para cada color.`}>
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={distribucion.datos} margin={{ top: 52, right: 10, left: -15, bottom: 8 }} barCategoryGap="28%" barGap={3}>
+              <defs>
+                <linearGradient id="historicoGradLightBrix" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#EBA0A8" /><stop offset="100%" stopColor="#D77A86" /></linearGradient>
+                <linearGradient id="historicoGradDarkBrix" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#8A2747" /><stop offset="100%" stopColor="#5A1430" /></linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+              <XAxis dataKey="rango" axisLine={false} tickLine={false} interval={0} height={40} tick={renderEjeBrixHistorico} />
+              <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} axisLine={false} tickLine={false} tick={{ fontSize: 12, fill: '#94a3b8', fontWeight: 500 }} tickFormatter={valor => `${valor}%`} />
+              <Tooltip cursor={{ fill: '#f8fafc', opacity: 0.55 }} formatter={(value, name) => [`${Number(value).toFixed(1)}%`, name]} labelFormatter={label => `${label}°Brix`} contentStyle={{ borderRadius: '12px', border: '1px solid #e2e8f0', boxShadow: '0 10px 24px rgba(15,23,42,.10)', fontWeight: 600, padding: '9px 12px' }} />
+              <Bar dataKey="Light" name="LIGHT" fill="url(#historicoGradLightBrix)" radius={[4, 4, 0, 0]} label={renderEtiquetaBrixHistorico} animationDuration={1000} barSize={20} opacity={0.76} activeBar={{ opacity: 1 }} />
+              <Bar dataKey="Dark" name="DARK" fill="url(#historicoGradDarkBrix)" radius={[4, 4, 0, 0]} label={renderEtiquetaBrixHistorico} animationDuration={1000} barSize={20} opacity={0.78} activeBar={{ opacity: 1 }} />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      ) : (
+        <div className="h-[244px] flex items-center justify-center px-4 text-center text-[13px] font-medium text-slate-400" role="status">
+          Sin mediciones de sólidos solubles para los filtros seleccionados.
+        </div>
+      )}
+    </div>
+  );
+};
 export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
   const [allInspecciones, setAllInspecciones] = useState([]);
   const [parametrosActuales, setParametrosActuales] = useState({ calidad: [], condicion: [] });
-  const [planta, setPlanta] = useState(null);
-  const [cargando, setCargando] = useState(true);
-  const [errorCarga, setErrorCarga] = useState('');
-  const [intentoCarga, setIntentoCarga] = useState(0);
   // Slider y Semanas
   const [fechasDisponibles, setFechasDisponibles] = useState([]);
   const [diasConProcesos, setDiasConProcesos] = useState([]);
   const [rangoIndices, setRangoIndices] = useState([0, 0]);
   const [semanasVisibles, setSemanasVisibles] = useState([]);
+  const [categoriaProceso, setCategoriaProceso] = useState(['CAT-1']);
   const [filtroExportadora, setFiltroExportadora] = useState('');
+  const [filtroHuerto, setFiltroHuerto] = useState('');
   const [filtroVariedad, setFiltroVariedad] = useState('');
+  const cambiarCategoriaProceso = nuevasCategorias => {
+    setCategoriaProceso(categoriasValidas(nuevasCategorias));
+    // Reiniciar los filtros dependientes al cambiar las categorías comerciales.
+    setFiltroExportadora('');
+    setFiltroHuerto('');
+    setFiltroVariedad('');
+  };
   // KPIs
   const [kpis, setKpis] = useState({ procesos: 0, exportable: 0, notaPredominante: '-', calidad: 0, condicion: 0 });
   const [distribucionNotas, setDistribucionNotas] = useState([
@@ -564,11 +787,12 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
     { name: 'A2', descripcion: 'Regular', value: 0.0001, displayValue: 0, color: '#eab308' },
     { name: 'A3', descripcion: 'Crítico', value: 0.0001, displayValue: 0, color: '#f43f5e' }
   ]);
-  const [evolucionNotas, setEvolucionNotas] = useState([]);
+  const [evolucionNotas, setEvolucionNotas] = useState([]); 
   const [evolucionDefectos, setEvolucionDefectos] = useState([]);
   const [evolucionExportable, setEvolucionExportable] = useState([]);
   const [defectosCalidad, setDefectosCalidad] = useState([]);
   const [defectosCondicion, setDefectosCondicion] = useState([]);
+  const [distribucionBrix, setDistribucionBrix] = useState(() => calcularDistribucionBrix());
   const [pctA1, setPctA1] = useState(0);
   const [pctA1A2, setPctA1A2] = useState(0);
   const [pctObjetados, setPctObjetados] = useState(0);
@@ -602,83 +826,59 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
     return () => clearTimeout(t);
   }, [animacionId]);
   useEffect(() => {
-    let activo = true;
-    let tiempoAgotado = false;
-    const controller = new AbortController();
-    const temporizador = setTimeout(() => {
-      tiempoAgotado = true;
-      controller.abort();
-    }, 15000);
-    const opciones = { method: 'GET', cache: 'no-store', redirect: 'error', signal: controller.signal };
     const cargarDatos = async () => {
-      setCargando(true);
-      setErrorCarga('');
-      setPlanta(null);
       try {
-        // Verificar la planta antes de consultar sus inspecciones y parámetros.
-        const resPlanta = await fetch(`${API_URL}/api/planta`, opciones);
-        if (!resPlanta.ok) throw new Error(`No se pudo identificar la planta (HTTP ${resPlanta.status}). Comprueba que el backend tenga /api/planta.`);
-        const plantaVerificada = validarPlantaHistorico(await resPlanta.json());
-        if (!activo) return;
-        if (controller.signal.aborted) throw new Error('Consulta cancelada.');
-        setPlanta(plantaVerificada);
         const [resInspecciones, resParametros] = await Promise.all([
-          fetch(`${API_URL}/api/inspecciones`, opciones),
-          fetch(`${API_URL}/api/parametros`, opciones)
+          fetch(`${API_URL}/api/inspecciones`),
+          fetch(`${API_URL}/api/parametros`)
         ]);
-        if (!resInspecciones.ok) throw new Error(`No se pudieron cargar las inspecciones (HTTP ${resInspecciones.status}).`);
         const data = await resInspecciones.json();
-        if (!Array.isArray(data)) throw new Error('El backend no devolvió una lista de inspecciones válida.');
         const parametros = resParametros.ok ? await resParametros.json() : { calidad: [], condicion: [] };
-        if (!activo) return;
-        if (controller.signal.aborted) throw new Error('Consulta cancelada.');
-        const processDates = data.map(p => getLocalYYYYMMDD(p.createdAt || p.fecha)).filter(Boolean);
-        const diasRegistrados = [...new Set(processDates)];
-        const hoyStrLocal = getLocalYYYYMMDD(getHoyStr());
-        if (hoyStrLocal) processDates.push(hoyStrLocal);
-        const uniqueDates = [...new Set(processDates)].sort();
-        const continuousDates = [];
-        if (uniqueDates.length) {
-          const [minY, minM, minD] = uniqueDates[0].split('-');
-          const [maxY, maxM, maxD] = uniqueDates[uniqueDates.length - 1].split('-');
-          const curr = new Date(+minY, +minM - 1, +minD, 12, 0, 0);
-          const fin = new Date(+maxY, +maxM - 1, +maxD, 12, 0, 0);
-          while (curr <= fin) {
-            continuousDates.push(`${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`);
-            curr.setDate(curr.getDate() + 1);
-          }
-        }
         setParametrosActuales({
-          calidad: Array.isArray(parametros?.calidad) ? parametros.calidad : [],
-          condicion: Array.isArray(parametros?.condicion) ? parametros.condicion : []
+          calidad: Array.isArray(parametros.calidad) ? parametros.calidad : [],
+          condicion: Array.isArray(parametros.condicion) ? parametros.condicion : []
         });
+        if (!Array.isArray(data)) return;
+        // Mantener las tres categorías para permitir alternarlas sin recargar.
         setAllInspecciones(data);
-        setDiasConProcesos(diasRegistrados);
-        setFechasDisponibles(continuousDates);
-        setRangoIndices([0, Math.max(0, continuousDates.length - 1)]);
       } catch (err) {
-        if (!activo) return;
-        const mensaje = tiempoAgotado
-          ? 'El servidor no respondió a tiempo. Revisa la conexión e intenta nuevamente.'
-          : err instanceof SyntaxError
-            ? 'El servidor no devolvió JSON válido. Revisa el backend y el proxy /api.'
-            : err instanceof TypeError
-              ? 'No se pudo cargar el histórico de temporada. Revisa la conexión y la respuesta del backend.'
-              : err.message || 'No se pudo cargar el histórico de temporada.';
-        setErrorCarga(mensaje);
         console.error('Error cargando histórico de temporada:', err);
-        controller.abort();
-      } finally {
-        clearTimeout(temporizador);
-        if (activo) setCargando(false);
       }
     };
     cargarDatos();
-    return () => { activo = false; clearTimeout(temporizador); controller.abort(); };
-  }, [intentoCarga]);
+  }, []);
+  // El rango, los días disponibles y el calendario corresponden exclusivamente
+  // a la categoría comercial seleccionada. Por defecto CAT-1.
+  useEffect(() => {
+    const seleccion = allInspecciones.filter(p => coincideCategoriaComercial(p, categoriaProceso));
+    const processDates = seleccion.map(p => getLocalYYYYMMDD(p.createdAt || p.fecha)).filter(Boolean);
+    setDiasConProcesos([...new Set(processDates)]);
+    const hoyStrLocal = getLocalYYYYMMDD(getHoyStr());
+    if (hoyStrLocal) processDates.push(hoyStrLocal);
+    const uniqueDates = [...new Set(processDates)].sort();
+    if (!uniqueDates.length) {
+      setFechasDisponibles([]);
+      setRangoIndices([0, 0]);
+      return;
+    }
+    const [minY, minM, minD] = uniqueDates[0].split('-');
+    const [maxY, maxM, maxD] = uniqueDates[uniqueDates.length - 1].split('-');
+    const curr = new Date(+minY, +minM - 1, +minD, 12, 0, 0);
+    const fin = new Date(+maxY, +maxM - 1, +maxD, 12, 0, 0);
+    const continuousDates = [];
+    while (curr <= fin) {
+      continuousDates.push(`${curr.getFullYear()}-${String(curr.getMonth() + 1).padStart(2, '0')}-${String(curr.getDate()).padStart(2, '0')}`);
+      curr.setDate(curr.getDate() + 1);
+    }
+    setFechasDisponibles(continuousDates);
+    setRangoIndices([0, continuousDates.length - 1]);
+  }, [allInspecciones, categoriaProceso]);
   // Recalcula todo el histórico cada vez que cambia el rango seleccionado.
   useEffect(() => {
-    if (!allInspecciones.length || !fechasDisponibles.length) return;
+    if (!allInspecciones.length || !fechasDisponibles.length) {
+      setDistribucionBrix(calcularDistribucionBrix());
+      return;
+    }
     setAnimacionId(v => v + 1);
     const inicio = fechasDisponibles[rangoIndices[0]];
     const fin = fechasDisponibles[rangoIndices[1]];
@@ -689,14 +889,20 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       semanasMap.get(w).push(i);
     });
     const weeksRange = [...new Set(fechasDisponibles.slice(rangoIndices[0], rangoIndices[1] + 1).map(getISOWeek))].sort((a, b) => a - b);
+    // Si el rango contiene una sola semana ISO, las tendencias pasan a diario.
+    // No cambia el cómputo de KPIs globales ni los filtros multicategoría.
+    const tendenciaDiaria = weeksRange.length === 1;
+    const clavePeriodo = fechaISO => tendenciaDiaria ? fechaISO : getISOWeek(fechaISO);
     setSemanasVisibles(weeksRange.map((week, idx) => ({ week, pct: weeksRange.length > 1 ? (idx / (weeksRange.length - 1)) * 100 : 50 })));
     const procesosFiltrados = allInspecciones.filter(p => {
       const d = getLocalYYYYMMDD(p.createdAt || p.fecha);
       const cumpleFecha = d && d >= inicio && d <= fin;
       const cumpleExportadora = !filtroExportadora || String(p.exportadora || '') === filtroExportadora;
+      const cumpleHuerto = coincideHuerto(p, filtroHuerto);
       const cumpleVariedad = !filtroVariedad || String(p.variedad || '') === filtroVariedad;
-      return cumpleFecha && cumpleExportadora && cumpleVariedad;
+      return coincideCategoriaComercial(p, categoriaProceso) && cumpleFecha && cumpleExportadora && cumpleHuerto && cumpleVariedad;
     });
+    setDistribucionBrix(calcularDistribucionBrix(procesosFiltrados));
     if (!procesosFiltrados.length) {
       setKpis({ procesos: 0, exportable: 0, notaPredominante: '-', calidad: 0, condicion: 0 });
       setDistribucionNotas([
@@ -728,17 +934,17 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       Object.entries(met.agregadoCond).forEach(([n, v]) => acumuladorCondicion[n] = (acumuladorCondicion[n] || 0) + v);
       const fechaDefecto = getLocalYYYYMMDD(p.createdAt || p.fecha);
       if (fechaDefecto && met.totalFrutos > 0) {
-        const weekDefecto = getISOWeek(fechaDefecto);
-        if (!defectosPorSemana[weekDefecto]) defectosPorSemana[weekDefecto] = { totalFrutos: 0, sinPedicelo: 0, machucon: 0, frutaBlanda: 0, partiduraAgua: 0, pitting: 0 };
-        defectosPorSemana[weekDefecto].totalFrutos += met.totalFrutos;
-        defectosPorSemana[weekDefecto].sinPedicelo += valorDefectoSeleccionado(met, 'sinPedicelo');
-        defectosPorSemana[weekDefecto].machucon += valorDefectoSeleccionado(met, 'machucon');
-        defectosPorSemana[weekDefecto].frutaBlanda += valorDefectoSeleccionado(met, 'frutaBlanda');
-        defectosPorSemana[weekDefecto].partiduraAgua += valorDefectoSeleccionado(met, 'partiduraAgua');
-        defectosPorSemana[weekDefecto].pitting += valorDefectoSeleccionado(met, 'pitting');
-        if (!exportablePorSemana[weekDefecto]) exportablePorSemana[weekDefecto] = { sum: 0, count: 0 };
-        exportablePorSemana[weekDefecto].sum += met.pExp;
-        exportablePorSemana[weekDefecto].count++;
+        const periodoDefecto = clavePeriodo(fechaDefecto);
+        if (!defectosPorSemana[periodoDefecto]) defectosPorSemana[periodoDefecto] = { totalFrutos: 0, sinPedicelo: 0, machucon: 0, frutaBlanda: 0, partiduraAgua: 0, pitting: 0 };
+        defectosPorSemana[periodoDefecto].totalFrutos += met.totalFrutos;
+        defectosPorSemana[periodoDefecto].sinPedicelo += valorDefectoSeleccionado(met, 'sinPedicelo');
+        defectosPorSemana[periodoDefecto].machucon += valorDefectoSeleccionado(met, 'machucon');
+        defectosPorSemana[periodoDefecto].frutaBlanda += valorDefectoSeleccionado(met, 'frutaBlanda');
+        defectosPorSemana[periodoDefecto].partiduraAgua += valorDefectoSeleccionado(met, 'partiduraAgua');
+        defectosPorSemana[periodoDefecto].pitting += valorDefectoSeleccionado(met, 'pitting');
+        if (!exportablePorSemana[periodoDefecto]) exportablePorSemana[periodoDefecto] = { sum: 0, count: 0 };
+        exportablePorSemana[periodoDefecto].sum += met.pExp;
+        exportablePorSemana[periodoDefecto].count++;
       }
       if (met.nota === '-') return;
       evaluables++;
@@ -749,10 +955,10 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       else catA3++;
       const dStr = getLocalYYYYMMDD(p.createdAt || p.fecha);
       if (!dStr) return;
-      const week = getISOWeek(dStr);
-      if (!categoriasPorSemana[week]) categoriasPorSemana[week] = { A1: 0, A2: 0, A3: 0, total: 0 };
-      categoriasPorSemana[week][categoriaNota]++;
-      categoriasPorSemana[week].total++;
+      const periodoNota = clavePeriodo(dStr);
+      if (!categoriasPorSemana[periodoNota]) categoriasPorSemana[periodoNota] = { A1: 0, A2: 0, A3: 0, total: 0 };
+      categoriasPorSemana[periodoNota][categoriaNota]++;
+      categoriasPorSemana[periodoNota].total++;
     });
     const totalProc = procesosFiltrados.length;
     const notaPredominante = Object.entries(notasMap).sort((a, b) => b[1] - a[1])[0]?.[0] || '-';
@@ -795,9 +1001,29 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       }
       return { weekName: `Sem ${w}`, dateText };
     };
-    setEvolucionNotas(weeksRange.map(w => {
-      const base = datosSemana(w);
-      const data = categoriasPorSemana[w];
+    // Solo para las líneas de tendencia, desglosar una semana ISO en 7 días.
+    // Cada día representa el agregado de los procesos inspeccionados ese día.
+    // Los días sin muestras permanecen como null: nunca se inventa un 0%.
+    const periodosTendencia = tendenciaDiaria
+      ? getDiasSemanaISO(inicio).map((fechaISO, indice) => {
+          const dia = NOMBRES_DIAS_SEMANA[indice];
+          const ddmm = `${fechaISO.slice(8, 10)}/${fechaISO.slice(5, 7)}`;
+          return {
+            clave: fechaISO,
+            weekName: dia,
+            dateText: ddmm,
+            etiquetaCompleta: `${dia} ${formatearRangoSemana(ddmm)} ${fechaISO.slice(0, 4)}`,
+            periodicidad: 'diaria'
+          };
+        })
+      : weeksRange.map(semana => ({
+          clave: semana,
+          ...datosSemana(semana),
+          periodicidad: 'semanal'
+        }));
+    setEvolucionNotas(periodosTendencia.map(periodo => {
+      const { clave, ...base } = periodo;
+      const data = categoriasPorSemana[clave];
       if (!data) return { ...base, A1: null, A2: null, A3: null };
       return {
         ...base,
@@ -806,9 +1032,9 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
         A3: data.total ? (data.A3 / data.total) * 100 : null
       };
     }));
-    setEvolucionDefectos(weeksRange.map(w => {
-      const base = datosSemana(w);
-      const data = defectosPorSemana[w];
+    setEvolucionDefectos(periodosTendencia.map(periodo => {
+      const { clave, ...base } = periodo;
+      const data = defectosPorSemana[clave];
       const total = data?.totalFrutos || 0;
       return {
         ...base,
@@ -819,12 +1045,12 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
         pitting: total ? (data.pitting / total) * 100 : null
       };
     }));
-    setEvolucionExportable(weeksRange.map(w => {
-      const base = datosSemana(w);
-      const data = exportablePorSemana[w];
+    setEvolucionExportable(periodosTendencia.map(periodo => {
+      const { clave, ...base } = periodo;
+      const data = exportablePorSemana[clave];
       return { ...base, exportable: data?.count ? data.sum / data.count : null };
     }));
-  }, [allInspecciones, rangoIndices, fechasDisponibles, parametrosActuales, filtroExportadora, filtroVariedad]);
+  }, [allInspecciones, rangoIndices, fechasDisponibles, parametrosActuales, categoriaProceso, filtroExportadora, filtroHuerto, filtroVariedad]);
   // Auto-scroll del ranking: intervalo liviano para evitar un requestAnimationFrame permanente.
   useEffect(() => {
     const el = scrollRef.current, contentBox = contentRef.current;
@@ -848,13 +1074,18 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       window.removeEventListener('resize', refreshHeight); document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [rankingHuertos]);
-  const exportadorasDisponibles = [...new Set(allInspecciones.map(p => String(p.exportadora || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+  const exportadorasDisponibles = [...new Set(allInspecciones
+    .filter(p => coincideCategoriaComercial(p, categoriaProceso))
+    .map(p => String(p.exportadora || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+  const huertosDisponibles = obtenerOpcionesHuertos(allInspecciones
+    .filter(p => coincideCategoriaComercial(p, categoriaProceso) && (!filtroExportadora || String(p.exportadora || '') === filtroExportadora)));
   const variedadesDisponibles = [...new Set(allInspecciones
-    .filter(p => !filtroExportadora || String(p.exportadora || '') === filtroExportadora)
+    .filter(p => coincideCategoriaComercial(p, categoriaProceso) && (!filtroExportadora || String(p.exportadora || '') === filtroExportadora) && coincideHuerto(p, filtroHuerto))
     .map(p => String(p.variedad || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
   const diasConProcesosFiltrados = [...new Set(allInspecciones
-    .filter(p => (!filtroExportadora || String(p.exportadora || '') === filtroExportadora) && (!filtroVariedad || String(p.variedad || '') === filtroVariedad))
+    .filter(p => coincideCategoriaComercial(p, categoriaProceso) && (!filtroExportadora || String(p.exportadora || '') === filtroExportadora) && coincideHuerto(p, filtroHuerto) && (!filtroVariedad || String(p.variedad || '') === filtroVariedad))
     .map(p => getLocalYYYYMMDD(p.createdAt || p.fecha)).filter(Boolean))];
+  const vistaDiaria = evolucionNotas[0]?.periodicidad === 'diaria';
   const seriesDefectosEvolucion = [
     { key: 'sinPedicelo', nombre: 'Sin pedicelo', color: '#EA580C', tooltipColor: '#F97316', duracion: 850, chipBg: 'rgba(249,115,22,0.06)', chipBorder: 'rgba(249,115,22,0.24)', dotHalo: 'rgba(249,115,22,0.15)', shadow: 'rgba(249,115,22,0.18)' },
     { key: 'machucon', nombre: 'Machucón', color: '#BE123C', tooltipColor: '#E11D48', duracion: 950, chipBg: 'rgba(190,18,60,0.06)', chipBorder: 'rgba(190,18,60,0.24)', dotHalo: 'rgba(190,18,60,0.14)', shadow: 'rgba(190,18,60,0.16)' },
@@ -895,33 +1126,34 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
       <div className="flex items-center justify-between bg-white border-b border-slate-200 px-3 sm:px-4 py-2.5 sm:py-3 shrink-0 z-50 shadow-sm">
         <div className="flex items-center gap-3">
           <button onClick={onAbrirMenu} className="p-2 text-slate-500 hover:bg-slate-100 rounded-lg"><Menu className="w-5 h-5" /></button>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2"><BarChart3 className="w-5 h-5 text-[#E96008]"/><h1 className="text-[13px] sm:text-[14px] lg:text-[15px] font-black text-slate-800 tracking-tight">Resumen de calidad histórico de temporada</h1></div>
-            <p className="mt-0.5 text-[11px] font-semibold text-slate-500" aria-live="polite">{planta ? `Planta ${planta.plantaNombre}` : cargando ? 'Verificando planta...' : 'Planta sin identificar'}</p>
-          </div>
+          <div className="flex items-center gap-2"><BarChart3 className="w-5 h-5 text-[#E96008]"/><h1 className="text-[13px] sm:text-[14px] lg:text-[15px] font-black text-slate-800 tracking-tight">Resumen de calidad histórico de temporada</h1></div>
         </div>
         <button onClick={onClose} className="p-2 text-slate-500 hover:bg-red-50 hover:text-red-500 rounded-lg"><X className="w-5 h-5" /></button>
       </div>
       <div className="flex-1 overflow-x-auto overflow-y-auto custom-scrollbar relative z-10">
         <div className="w-full min-w-0 px-3 sm:px-4 md:px-6 lg:px-8 pt-2 md:pt-3 lg:pt-4 pb-4 md:pb-6 lg:pb-8 space-y-4 md:space-y-6">
-          {errorCarga && (
-            <div role="alert" className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-              <p className="font-semibold">{errorCarga}</p>
-              <button type="button" onClick={() => setIntentoCarga(v => v + 1)} disabled={cargando} className="shrink-0 rounded-lg border border-red-200 bg-white px-4 py-2 text-xs font-bold hover:bg-red-100 disabled:opacity-50">Reintentar</button>
-            </div>
-          )}
-          {cargando && <p role="status" className="text-[12px] font-semibold text-slate-500">Cargando histórico de temporada...</p>}
           {/* CONTROLES SUPERIORES: FILTROS A LA IZQUIERDA Y RANGO A LA DERECHA */}
-          <div className="flex flex-col lg:flex-row lg:justify-between items-stretch lg:items-start relative z-40 mb-2 pb-3 gap-4 lg:gap-6">
-            <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_1px_minmax(0,1fr)] items-end gap-3 pt-0.5 w-full lg:w-auto">
+          <div className="flex flex-col lg:flex-row lg:flex-wrap lg:justify-between items-stretch lg:items-start relative z-40 mb-2 pb-3 gap-4 lg:gap-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 items-end gap-3 pt-0.5 w-full lg:w-auto">
+              <FiltroCategoriasProceso
+                seleccionadas={categoriaProceso}
+                onChange={cambiarCategoriaProceso}
+                compacto
+              />
               <label className="flex flex-col gap-1">
                 <span className="text-[9px] font-black uppercase tracking-wider text-slate-500">Exportadora</span>
-                <select value={filtroExportadora} onChange={(e) => { setFiltroExportadora(e.target.value); setFiltroVariedad(''); }} className="w-full sm:w-[180px] h-[36px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 outline-none focus:border-slate-400 transition-colors shadow-sm">
+                <select value={filtroExportadora} onChange={(e) => { setFiltroExportadora(e.target.value); setFiltroHuerto(''); setFiltroVariedad(''); }} className="w-full sm:w-[180px] h-[36px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 outline-none focus:border-slate-400 transition-colors shadow-sm">
                   <option value="">Todas</option>
                   {exportadorasDisponibles.map(nombre => <option key={nombre} value={nombre}>{nombre}</option>)}
                 </select>
               </label>
-              <div className="hidden sm:block h-[45px] w-px bg-slate-200/90 mt-1"></div>
+              <label className="flex flex-col gap-1">
+                <span className="text-[9px] font-black uppercase tracking-wider text-slate-500">Huerto</span>
+                <select value={filtroHuerto} onChange={(e) => { setFiltroHuerto(e.target.value); setFiltroVariedad(''); }} className="w-full sm:w-[195px] h-[36px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 outline-none focus:border-slate-400 transition-colors shadow-sm">
+                  <option value="">Todos los huertos</option>
+                  {huertosDisponibles.map(huerto => <option key={huerto.clave} value={huerto.clave}>{huerto.etiqueta}</option>)}
+                </select>
+              </label>
               <label className="flex flex-col gap-1">
                 <span className="text-[9px] font-black uppercase tracking-wider text-slate-500">Variedad</span>
                 <select value={filtroVariedad} onChange={(e) => setFiltroVariedad(e.target.value)} className="w-full sm:w-[165px] h-[36px] rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 outline-none focus:border-slate-400 transition-colors shadow-sm">
@@ -1122,12 +1354,12 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
               </div>
             </div>
             <div className="animated-card animate-fade-in delay-2 col-span-12 lg:col-span-8 min-w-0 bg-white border border-slate-200 rounded-2xl p-6 shadow-sm flex flex-col relative self-start">
-              <h3 className="text-[14px] font-black text-slate-800 mb-2 uppercase tracking-wide">EVOLUCIÓN CALIFICACIONES</h3>
+              <h3 className="text-[14px] font-black text-slate-800 mb-2 uppercase tracking-wide">EVOLUCIÓN CALIFICACIONES <span className="ml-2 text-[10px] font-semibold text-slate-400 normal-case tracking-normal">{vistaDiaria ? "Por día" : "Por semana"}</span></h3>
               <div className="w-full h-[230px] mt-1 relative">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={evolucionNotas} margin={{ top: 36, right: 18, left: -8, bottom: 50 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F1F5F9" />
-                    <XAxis dataKey="weekName" axisLine={false} tickLine={false} padding={{ left: 18, right: 18 }} tick={(props) => {
+                    <XAxis dataKey="weekName" interval={vistaDiaria ? 0 : "preserveEnd"} axisLine={false} tickLine={false} padding={{ left: 18, right: 18 }} tick={(props) => {
                       const { x, y, payload } = props;
                       const item = evolucionNotas[payload.index];
                       const esPrimero = payload.index === 0;
@@ -1167,7 +1399,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
           <div key={`evoluciones-extra-${animacionId}`} className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:gap-5 mt-5 items-stretch">
             <div className="animated-card animate-fade-in delay-3 bg-white border border-slate-200 rounded-[24px] p-3 sm:p-4 shadow-sm flex flex-col min-w-0 overflow-hidden h-full">
               <div className="flex items-center mb-2 px-1">
-                <h3 className="text-[13px] sm:text-[14px] font-black text-slate-800 uppercase tracking-wide">EVOLUCIÓN DE DEFECTOS</h3>
+                <h3 className="text-[13px] sm:text-[14px] font-black text-slate-800 uppercase tracking-wide">EVOLUCIÓN DE DEFECTOS <span className="ml-2 text-[10px] font-semibold text-slate-400 normal-case tracking-normal">{vistaDiaria ? "Por día" : "Por semana"}</span></h3>
               </div>
               <div className="w-full h-[250px] sm:h-[265px] rounded-[18px] border border-slate-100 bg-[linear-gradient(180deg,rgba(248,250,252,.6),rgba(255,255,255,0))]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -1202,7 +1434,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
                     <YAxis domain={[0, dominioMaxDefectos]} ticks={ticksDefectos} axisLine={false} tickLine={false} width={48} tick={{ fontSize: 11, fill: '#64748B', fontWeight: 700 }} tickFormatter={(v) => `${Number(v).toFixed(1)}%`} />
                     <Tooltip
                       cursor={{ stroke: '#CBD5E1', strokeWidth: 1.2, strokeDasharray: '4 4' }}
-                      content={<TooltipEvolucionDefectos seriesMap={seriesDefectosMap} semanaPico={semanaPicoDefectos} />}
+                      content={<TooltipEvolucionDefectos seriesMap={seriesDefectosMap} semanaPico={semanaPicoDefectos} vistaDiaria={vistaDiaria} />}
                     />
                     <Area
                       type="monotone"
@@ -1280,7 +1512,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
             </div>
             <div className="animated-card animate-fade-in delay-4 bg-white border border-slate-200 rounded-2xl p-3 sm:p-4 shadow-sm flex flex-col min-w-0 overflow-hidden h-full">
               <div className="flex items-center mb-2 px-1">
-                <h3 className="text-[13px] sm:text-[14px] font-black text-slate-800 uppercase tracking-wide">EVOLUCIÓN PORCENTAJE EXPORTABLE</h3>
+                <h3 className="text-[13px] sm:text-[14px] font-black text-slate-800 uppercase tracking-wide">EVOLUCIÓN PORCENTAJE EXPORTABLE <span className="ml-2 text-[10px] font-semibold text-slate-400 normal-case tracking-normal">{vistaDiaria ? "Por día" : "Por semana"}</span></h3>
               </div>
               <div className="w-full h-[250px] sm:h-[265px]">
                 <ResponsiveContainer width="100%" height="100%">
@@ -1322,7 +1554,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
                       tick={(props) => {
                         const { x, y, payload } = props;
                         const item = evolucionExportable[payload.index];
-                        const esUltimo = payload.index === evolucionExportable.length - 1;
+                        const esUltimo = !vistaDiaria && payload.index === evolucionExportable.length - 1;
                         return (
                           <g transform={`translate(${x},${y})`}>
                             <text x={0} y={20} textAnchor="middle" fill={esUltimo ? '#107E44' : '#0F172A'} fontSize={12} fontWeight={700}>{payload.value}{esUltimo ? ' (Act.)' : ''}</text>
@@ -1336,6 +1568,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
                       cursor={{ stroke: '#CBD5E1', strokeWidth: 1.4, strokeDasharray: '4 4' }}
                       contentStyle={{ borderRadius: 12, border: '1px solid #E2E8F0', boxShadow: '0 14px 34px rgba(15,23,42,.10)', background: 'rgba(255,255,255,0.96)', backdropFilter: 'blur(8px)' }}
                       formatter={(value) => [value == null ? '-' : `${Number(value).toFixed(1).replace('.', ',')}%`, '% Exportable Real']}
+                      labelFormatter={(label, payload) => payload?.[0]?.payload?.etiquetaCompleta || label}
                       labelStyle={{ fontWeight: 800, color: '#334155' }}
                     />
                     <Line
@@ -1364,20 +1597,20 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
               </div>
             </div>
           </div>
-          {/* ================= SECCIÓN 4: PRINCIPALES DEFECTOS ================= */}
-          <div key={`defectos-${animacionId}`} className="grid grid-cols-12 gap-5 mt-5 pb-8">
-            <div className="animated-card animate-fade-in delay-3 col-span-12 bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+          {/* ================= SECCIÓN 4: DEFECTOS Y SÓLIDOS SOLUBLES ================= */}
+          <div key={`defectos-${animacionId}`} className="grid grid-cols-12 gap-5 mt-5 pb-8 items-stretch">
+            <div className="animated-card animate-fade-in delay-3 col-span-12 xl:col-span-8 min-w-0 bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
               <h3 className="text-[14px] font-black text-slate-800 mb-6 uppercase tracking-wide">
                 PRINCIPALES DEFECTOS <span className="text-slate-400 text-[12px] font-bold capitalize tracking-normal ml-2">(Promedio del rango seleccionado)</span>
               </h3>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-x-16">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 2xl:gap-x-8">
                 <div>
                   <h4 className="text-[13px] font-black text-[#EA580C] mb-4 uppercase tracking-wider">CALIDAD</h4>
                   <div className="space-y-1">
                     {defectosCalidad.length > 0 ? defectosCalidad.map((d, i) => <BarraDefecto key={i} nombre={d.nombre} pct={d.pct} colorClass="bg-gradient-to-r from-orange-400 to-orange-500" />) : <p className="text-sm font-bold text-slate-300 py-4 text-center">Sin defectos</p>}
                   </div>
                 </div>
-                <div className="lg:border-l border-slate-100 lg:pl-16">
+                <div className="lg:border-l border-slate-100 lg:pl-6 2xl:pl-8">
                   <h4 className="text-[13px] font-black text-[#DC2626] mb-4 uppercase tracking-wider">CONDICIÓN</h4>
                   <div className="space-y-1">
                     {defectosCondicion.length > 0 ? defectosCondicion.map((d, i) => <BarraDefecto key={i} nombre={d.nombre} pct={d.pct} colorClass="bg-gradient-to-r from-red-500 to-red-600" />) : <p className="text-sm font-bold text-slate-300 py-4 text-center">Sin defectos</p>}
@@ -1385,6 +1618,7 @@ export default function DashboardHistoricoTemporada({ onClose, onAbrirMenu }) {
                 </div>
               </div>
             </div>
+            <GraficoDistribucionBrix distribucion={distribucionBrix} />
           </div>
         </div>
       </div>

@@ -7,6 +7,7 @@ import DashboardHistoricoTemporada from './modules/dashboard/DashboardHistorico'
 import NuevoProceso from './modules/inspeccion/NuevoProceso';
 import InspeccionModule from './modules/inspeccion/InspeccionModule';
 import TemperaturaLineaModule from './modules/digitacion/TemperaturaLineaModule';
+import ResumenTermicoModule from './modules/digitacion/ResumenTermicoModule';
 import HistorialProcesosView from './modules/historial/HistorialProcesosView';
 import GestionExportadoras from './modules/ajustes/GestionExportadoras';
 import GestionVariedades from './modules/ajustes/GestionVariedades';
@@ -41,20 +42,23 @@ export default function App() {
   const puedeVerDashboard=tienePermiso(user,'ver_dashboard');
   const puedeVerHistorial=tienePermiso(user,'ver_historial');
   const puedeDigitacion=tienePermiso(user,'acceder_digitacion');
+  // Resumen termico: consulta disponible para toda sesion de EVAP.
+  // No concede permisos de registro, edicion o eliminacion de temperaturas.
+  const puedeVerResumenTermico=Boolean(user);
   const puedeEliminarProcesos=tienePermiso(user,'eliminar_procesos');
   const puedeGestionarAjustes=tienePermiso(user,'gestionar_ajustes');
   // ================= MEMORIA PERSISTENTE DE RUTAS =================
   const [currentView, setCurrentView] = useState(() => {
     return localStorage.getItem('qc_current_view') || 'home';
   });
-  // Historial de procesos y Control Temperatura ocupan todo el ancho móvil.
+  // Historial de procesos y los módulos de temperaturas ocupan todo el ancho móvil.
   // El sidebar original solo se muestra al pulsar el botón miniatura del módulo.
-  const ocultarSidebarEnMovil = ['digitacion-temperatura', 'historial'].includes(currentView);
+  const ocultarSidebarEnMovil = ['digitacion-temperatura', 'resumen_termico', 'historial'].includes(currentView);
   useEffect(()=>{
     if(!user)return;
-    const noPermitida=(currentView==='nuevo-proceso'&&!puedeCrearProceso)||(currentView==='historial'&&!puedeVerHistorial)||(currentView.startsWith('dashboard_')&&!puedeVerDashboard)||(currentView==='digitacion-temperatura'&&!puedeDigitacion)||(currentView.startsWith('ajustes-')&&!puedeGestionarAjustes);
+    const noPermitida=(currentView==='nuevo-proceso'&&!puedeCrearProceso)||(currentView==='historial'&&!puedeVerHistorial)||(currentView.startsWith('dashboard_')&&!puedeVerDashboard)||(currentView==='digitacion-temperatura'&&!puedeDigitacion)||(currentView==='resumen_termico'&&!puedeVerResumenTermico)||(currentView.startsWith('ajustes-')&&!puedeGestionarAjustes);
     if(noPermitida)setCurrentView('home');
-  },[user,currentView,puedeCrearProceso,puedeVerHistorial,puedeVerDashboard,puedeDigitacion,puedeGestionarAjustes]);
+  },[user,currentView,puedeCrearProceso,puedeVerHistorial,puedeVerDashboard,puedeDigitacion,puedeVerResumenTermico,puedeGestionarAjustes]);
   const [isCollapsed, setIsCollapsed] = useState(() => {
     return localStorage.getItem('qc_is_collapsed') === 'true';
   });
@@ -352,19 +356,32 @@ export default function App() {
                   )}
                 </div>
                 </>)}
-                {/* SECCIÓN DIGITACIÓN */}
-                {puedeDigitacion && (
+                {/* SECCIÓN TEMPERATURAS */}
+                {(puedeDigitacion || puedeVerResumenTermico) && (
                   <>
                     <div className="pt-4 mt-2 mb-2 border-t border-[#F1F5F9]">
-                      <p className="px-4 text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider">Control temperatura</p>
+                      <p className="px-4 text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider">Temperaturas</p>
                     </div>
-                    <button
-                      onClick={() => intentarNavegar('digitacion-temperatura')}
-                      className={`group w-full flex items-center px-3.5 py-2.5 rounded-[10px] transition-all duration-150 ${currentView === 'digitacion-temperatura' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
-                    >
-                      <Thermometer className="w-5 h-5 text-[#EA580C] shrink-0 group-hover:scale-[1.06] transition-transform duration-150" />
-                      <span className="text-[14px] font-semibold truncate ml-3">Control Temperatura</span>
-                    </button>
+                    {puedeDigitacion && (
+                      <button
+                        onClick={() => intentarNavegar('digitacion-temperatura')}
+                        className={`group w-full flex items-center px-3.5 py-2.5 rounded-[10px] transition-all duration-150 ${currentView === 'digitacion-temperatura' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
+                      >
+                        <Thermometer className="w-5 h-5 text-[#EA580C] shrink-0 group-hover:scale-[1.06] transition-transform duration-150" />
+                        <span className="text-[14px] font-semibold truncate ml-3">Control Temperatura</span>
+                      </button>
+                    )}
+                    {puedeVerResumenTermico && (
+                      <button
+                        type="button"
+                        aria-label="Resumen térmico"
+                        onClick={() => intentarNavegar('resumen_termico')}
+                        className={`group w-full flex items-center px-3.5 py-2.5 rounded-[10px] transition-all duration-150 ${currentView === 'resumen_termico' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
+                      >
+                        <LineChart className="w-5 h-5 text-[#0284C7] shrink-0 group-hover:scale-[1.06] transition-transform duration-150" />
+                        <span className="text-[14px] font-semibold truncate ml-3">Resumen térmico</span>
+                      </button>
+                    )}
                   </>
                 )}
                 {/* SECCIÓN ADMINISTRACIÓN */}
@@ -509,20 +526,34 @@ export default function App() {
             )}
           </div>
           </>)}
-          {/* SECCIÓN DIGITACIÓN */}
-          {puedeDigitacion && (
+          {/* SECCIÓN TEMPERATURAS */}
+          {(puedeDigitacion || puedeVerResumenTermico) && (
             <>
               <div className="pt-4 mt-2 mb-2 border-t border-[#F1F5F9]">
-                {!isCollapsed && <p className="px-4 text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider">Control temperatura</p>}
+                {!isCollapsed && <p className="px-4 text-[11px] font-bold text-[#94A3B8] uppercase tracking-wider">Temperaturas</p>}
               </div>
-              <button
-                onClick={() => intentarNavegar('digitacion-temperatura')}
-                title={isCollapsed ? 'Control Temperatura' : undefined}
-                className={`group w-full flex items-center ${isCollapsed ? 'justify-center px-0 py-2.5' : 'px-3.5 py-2.5'} rounded-[10px] transition-all duration-200 ${currentView === 'digitacion-temperatura' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
-              >
-                <Thermometer className="w-5 h-5 text-[#EA580C] shrink-0 group-hover:scale-[1.06] transition-transform duration-200" />
-                {!isCollapsed && <span className="text-[14px] font-semibold truncate ml-3">Control Temperatura</span>}
-              </button>
+              {puedeDigitacion && (
+                <button
+                  onClick={() => intentarNavegar('digitacion-temperatura')}
+                  title={isCollapsed ? 'Control Temperatura' : undefined}
+                  className={`group w-full flex items-center ${isCollapsed ? 'justify-center px-0 py-2.5' : 'px-3.5 py-2.5'} rounded-[10px] transition-all duration-200 ${currentView === 'digitacion-temperatura' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
+                >
+                  <Thermometer className="w-5 h-5 text-[#EA580C] shrink-0 group-hover:scale-[1.06] transition-transform duration-200" />
+                  {!isCollapsed && <span className="text-[14px] font-semibold truncate ml-3">Control Temperatura</span>}
+                </button>
+              )}
+              {puedeVerResumenTermico && (
+                <button
+                  type="button"
+                  aria-label="Resumen térmico"
+                  onClick={() => intentarNavegar('resumen_termico')}
+                  title={isCollapsed ? 'Resumen térmico' : undefined}
+                  className={`group w-full flex items-center ${isCollapsed ? 'justify-center px-0 py-2.5' : 'px-3.5 py-2.5'} rounded-[10px] transition-all duration-200 ${currentView === 'resumen_termico' ? 'bg-[#FFF7ED] border border-[#FFEDD5] text-[#9A3412]' : 'text-[#1E293B] hover:bg-[#F8FAFC] hover:text-[#0F172A] hover:translate-x-[3px]'}`}
+                >
+                  <LineChart className="w-5 h-5 text-[#0284C7] shrink-0 group-hover:scale-[1.06] transition-transform duration-200" />
+                  {!isCollapsed && <span className="text-[14px] font-semibold truncate ml-3">Resumen térmico</span>}
+                </button>
+              )}
             </>
           )}
           {/* Permiso Sidebar: Solo Admin ve Ajustes */}
@@ -610,6 +641,13 @@ export default function App() {
             plantaId={user.planta_id ?? user.plantaId ?? null}
             onAbrirMenu={() => { setIsCollapsed(false); setShowDrawer(true); }}
             onRegistrarGuardSalida={registrarGuardTemperatura}
+          />
+        )}
+        {currentView === 'resumen_termico' && puedeVerResumenTermico && (
+          <ResumenTermicoModule
+            usuario={user}
+            onAbrirMenu={() => { setIsCollapsed(false); setShowDrawer(true); }}
+            onClose={() => intentarNavegar('home')}
           />
         )}
         {currentView === 'ajustes-exportadoras' && puedeGestionarAjustes && <div className="p-6 md:p-8 overflow-y-auto h-full animate-fade-in"><GestionExportadoras exportadoras={dbData.exportadoras} setExportadoras={(nuevas) => setDbData(prev => ({ ...prev, exportadoras: nuevas }))} /></div>}
