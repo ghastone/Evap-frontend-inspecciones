@@ -6,13 +6,14 @@ import obfuscatorPlugin from 'vite-plugin-javascript-obfuscator'
 
 export default defineConfig({
   server: {
-    allowedHosts: true
+    host: '127.0.0.1'
   },
   plugins: [
     tailwindcss(), // Plugin nativo de Tailwind v4
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      workbox: { maximumFileSizeToCacheInBytes: 3 * 1024 * 1024 },
       includeAssets: ['favicon.ico', 'apple-touch-icon.png'],
       manifest: {
         name: 'QC Evap Plus - Ingreso',
