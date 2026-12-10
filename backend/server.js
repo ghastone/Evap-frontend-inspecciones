@@ -1648,7 +1648,7 @@ app.delete('/api/digitacion/temperaturas/hora', autorizarEliminarTemperaturas, a
 // =========================================================================
 // MODO COLABORATIVO
 // =========================================================================
-async function cargarCajasProcesoColaborativo(client, procesoId) {
+async function cargarCajasProcesoColaborativo(client, procesoId, cajaId = null) {
   const result = await client.query(`
     SELECT c.id as caja_id, c.num_caja as "numCaja", c.frutos_evaluados as frutos,
            c.calibre, c.temperatura_pulpa as "tempPulpa", c.brix, c.color_embalaje as color, c.observacion, c.usuario_id as "usuarioId",
@@ -1658,9 +1658,9 @@ async function cargarCajasProcesoColaborativo(client, procesoId) {
     LEFT JOIN usuarios u ON u.id = c.usuario_id
     LEFT JOIN caja_defectos cd ON c.id = cd.caja_id
     LEFT JOIN defectos d ON cd.defecto_id = d.id
-    WHERE c.proceso_id = $1
+    WHERE c.proceso_id = $1 AND ($2::int IS NULL OR c.id = $2)
     ORDER BY c.id ASC
-  `, [procesoId]);
+  `, [procesoId, cajaId]);
   const cajasMap = {};
   result.rows.forEach(row => {
     if (!cajasMap[row.caja_id]) {
@@ -1729,14 +1729,20 @@ app.get('/api/procesos/colaborativo/activo-detalle', async (req, res) => {
 });
 // v65 - Retomar un proceso cerrado desde Historial, sin duplicar el registro.
 // La autorizacion se comprueba en PostgreSQL y no se confia en usuarioId del cliente.
+function puedeCrearProceso(usuario) {
+  if (usuario.role === 'admin') return true;
+  const permisos = usuario.permisos ?? {};
+  return Object.prototype.hasOwnProperty.call(permisos, 'crear_proceso')
+    ? permisos.crear_proceso === true
+    : ['qc', 'qc_avanzado'].includes(usuario.role);
+}
 function permisoRetomarProceso(usuario) {
-  if (!usuario) return false;
+  if (!usuario || !puedeCrearProceso(usuario)) return false;
   if (usuario.role === 'admin') return true;
   const permisos = usuario.permisos && typeof usuario.permisos === 'object' && !Array.isArray(usuario.permisos) ? usuario.permisos : {};
-  const defectoCrear = usuario.role === 'qc' || usuario.role === 'qc_avanzado';
-  const defectoHistorial = defectoCrear || usuario.role === 'gerencia';
-  const tiene = (clave, defecto) => Object.prototype.hasOwnProperty.call(permisos, clave) ? permisos[clave] === true : defecto;
-  return tiene('crear_proceso', defectoCrear) && tiene('ver_historial', defectoHistorial);
+  return Object.prototype.hasOwnProperty.call(permisos, 'ver_historial')
+    ? permisos.ver_historial === true
+    : ['qc', 'qc_avanzado', 'gerencia'].includes(usuario.role);
 }
 async function autorizarRetomarProceso(req, res, next) {
   try {
@@ -1839,12 +1845,43 @@ app.post('/api/procesos/:id/retomar', autorizarRetomarProceso, async (req, res) 
   } finally { if (client) client.release(); }
 });
 
+async function autorizarCrearProceso(req, res, next) {
+  try {
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
+    if (!bearer) return res.status(401).json({ error: 'Inicia sesión para crear o unirte a un proceso.' });
+    const clave = hashTokenTemperaturas(bearer[1]);
+    const sesion = sesionesEliminarTemperaturas.get(clave);
+    if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
+      sesionesEliminarTemperaturas.delete(clave);
+      return res.status(401).json({ error: 'La sesión venció. Vuelve a ingresar en EVAP.' });
+    }
+    if (req.body?.plantaId !== sesion.plantaId) {
+      return res.status(409).json({ code: 'PLANTA_INCORRECTA', error: 'La solicitud no corresponde a la planta de la sesión.' });
+    }
+    const { rows } = await pool.query('SELECT id, username, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
+    const usuario = rows[0];
+    if (!usuario) {
+      sesionesEliminarTemperaturas.delete(clave);
+      return res.status(401).json({ error: 'Tu cuenta ya no está disponible.' });
+    }
+    if (!puedeCrearProceso(usuario)) {
+      return res.status(403).json({ error: 'No tienes permiso para crear o unirte a un proceso.' });
+    }
+    req.usuarioCreacionProceso = { id: usuario.id, username: String(usuario.username).slice(0, 100) };
+    return next();
+  } catch (error) {
+    console.error('[EVAP] Error autorizando la creación del proceso:', error);
+    return res.status(500).json({ error: 'No se pudo verificar el permiso para crear procesos.' });
+  }
+}
+
 // Crea un proceso SOLO si no existe otro En curso. Si ya existe el mismo número, se une.
-app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
+app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { numProceso, exportadora, csg, variedad, categoria, fecha, horaInicio, clientId, preferredCaja, usuarioId, username } = req.body || {};
+    const { numProceso, exportadora, csg, variedad, categoria, fecha, horaInicio, clientId, preferredCaja } = req.body || {};
+    const { id: usuarioId, username } = req.usuarioCreacionProceso;
     const numero = Number(numProceso);
     if (!Number.isInteger(numero) || numero < 1) throw new Error('El número de proceso no es válido.');
     await client.query('SELECT pg_advisory_xact_lock($1)', [20261008]);
@@ -1912,6 +1949,7 @@ app.post('/api/procesos/colaborativo/iniciar', async (req, res) => {
     const cajasPrevias = await cargarCajasProcesoColaborativo(client, procesoId);
     const usuariosProceso = obtenerParticipantesProceso(procesoId);
     await client.query('COMMIT');
+    if (!esUnion) console.info(`[EVAP] Planta ${PLANTA_ID}: usuario ${usuarioId} creó el proceso ${procesoId}`);
     res.json({ success: true, procesoId, categoria: categoriaRegistrada, clientId: idCliente, nextCaja, nextCajaVisual,
       cajasPrevias, esUnion, usuariosProceso, usuariosEnProceso: usuariosProceso.length,
       maxUsuarios: MAX_USUARIOS_PROCESO, mensaje: esUnion ? 'Te uniste al proceso exitosamente' : 'Proceso creado' });
@@ -2062,6 +2100,151 @@ app.post('/api/procesos/colaborativo/caja', async (req, res) => {
     res.status(error.status || 500).json({ error: error.message });
   } finally { client.release(); }
 });
+// v69 - Edicion completa de una caja guardada, sin crear otra caja.
+// Reutiliza la sesion emitida por el login y comprueba la planta y el permiso.
+async function autorizarEditarCajaEnCurso(req, res, next) {
+  try {
+    if (req.body?.plantaId !== PLANTA_ID) {
+      return res.status(409).json({ code: 'PLANTA_INCORRECTA', error: 'La planta de la sesion no coincide con el servidor. No se realizaron cambios.' });
+    }
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
+    if (!bearer) return res.status(401).json({ error: 'Vuelve a iniciar sesion para editar cajas guardadas.' });
+    const hash = hashTokenTemperaturas(bearer[1]);
+    const sesion = sesionesEliminarTemperaturas.get(hash);
+    if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
+      sesionesEliminarTemperaturas.delete(hash);
+      return res.status(401).json({ error: 'La sesion de edicion vencio. Vuelve a iniciar sesion en esta planta.' });
+    }
+    const { rows } = await pool.query('SELECT role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
+    const usuario = rows[0];
+    if (!usuario) return res.status(401).json({ error: 'La cuenta ya no esta disponible.' });
+    if (!puedeCrearProceso(usuario)) return res.status(403).json({ error: 'No tienes permiso para inspeccionar procesos.' });
+    return next();
+  } catch (error) {
+    console.error('[EVAP] Error autorizando edicion de caja:', error);
+    return res.status(500).json({ error: 'No se pudo comprobar el permiso de edicion.' });
+  }
+}
+const errorEdicionCaja = (mensaje, status = 400, code = 'CAJA_INVALIDA') => Object.assign(new Error(mensaje), { status, code });
+const CAMPOS_EDICION_CAJA = ['frutos', 'calibre', 'tempPulpa', 'brix', 'color', 'observacion'];
+const MAPAS_EDICION_CAJA = ['defCalidad', 'defCondicion'];
+function normalizarEdicionCaja(caja) {
+  if (!caja || typeof caja !== 'object' || Array.isArray(caja) ||
+      [...CAMPOS_EDICION_CAJA, ...MAPAS_EDICION_CAJA].some(campo => !Object.prototype.hasOwnProperty.call(caja, campo))) {
+    throw errorEdicionCaja('La edicion debe incluir todos los campos y ambas listas de defectos.');
+  }
+  const entero = (valor, nombre) => {
+    const texto = String(valor ?? '').trim();
+    if (texto === '') return 0;
+    if (!/^\d+$/.test(texto) || Number(texto) > 2147483647) throw errorEdicionCaja(`${nombre}: ingresa una cantidad entera no negativa.`);
+    return Number(texto);
+  };
+  const defectos = mapa => {
+    if (!mapa || typeof mapa !== 'object' || Array.isArray(mapa)) throw errorEdicionCaja('Lista de defectos no valida.');
+    return Object.fromEntries(Object.entries(mapa).map(([nombre, cantidad]) => [nombre, entero(cantidad, nombre)]).filter(([, cantidad]) => cantidad > 0));
+  };
+  const textoBrix = String(caja.brix ?? '').trim().replace(',', '.');
+  if (textoBrix && (!/^\d+(?:\.\d+)?$/.test(textoBrix) || !Number.isFinite(Number(textoBrix)))) throw errorEdicionCaja('Los grados Brix deben ser un numero valido.');
+  return {
+    frutos: entero(caja.frutos, 'Muestra'), calibre: String(caja.calibre ?? '').trim() || null,
+    tempPulpa: normalizarTempPulpaCaja(caja.tempPulpa), brix: textoBrix === '' ? null : Number(textoBrix),
+    color: String(caja.color ?? '').trim() || null, observacion: normalizarObservacionCaja(caja.observacion),
+    defCalidad: defectos(caja.defCalidad), defCondicion: defectos(caja.defCondicion)
+  };
+}
+// Fusionar solo los cambios realizados por este inspector. Si otro inspector
+// cambio el MISMO campo de forma distinta, no sobrescribir su trabajo.
+function combinarEdicionCaja(actual, original, editada) {
+  const elegir = (antes, ahora, nuevo, campo) => {
+    if (nuevo === antes) return ahora;
+    if (ahora !== antes && ahora !== nuevo) throw errorEdicionCaja(`Otro inspector modifico ${campo}. Reabre la caja para revisar los valores actuales antes de editar nuevamente.`, 409, 'CAJA_MODIFICADA');
+    return nuevo;
+  };
+  const resultado = {};
+  for (const campo of CAMPOS_EDICION_CAJA) resultado[campo] = elegir(original[campo], actual[campo], editada[campo], campo);
+  if (actual.tempPulpa !== null && resultado.tempPulpa === null) throw errorEdicionCaja('La caja ya tiene temperatura de pulpa registrada. Ingresa un valor antes de guardar.');
+  if (resultado.color !== actual.color && !['Light', 'Dark'].includes(resultado.color)) throw errorEdicionCaja('Selecciona un color de embalaje valido.');
+  for (const campo of MAPAS_EDICION_CAJA) {
+    const antes = new Map(Object.entries(original[campo]));
+    const ahora = new Map(Object.entries(actual[campo]));
+    const nuevo = new Map(Object.entries(editada[campo]));
+    for (const nombre of new Set([...antes.keys(), ...nuevo.keys()])) {
+      const valor = elegir(antes.get(nombre) ?? 0, ahora.get(nombre) ?? 0, nuevo.get(nombre) ?? 0, nombre);
+      if (valor > 0) ahora.set(nombre, valor); else ahora.delete(nombre);
+    }
+    resultado[campo] = Object.fromEntries(ahora);
+  }
+  return resultado;
+}
+// Actualizar solo los defectos modificados, preservando incluso filas antiguas
+// no visibles en el catalogo actual. Cero elimina la cantidad previa.
+async function persistirDefectosEditados(client, cajaId, actual, resultado) {
+  const cambios = [];
+  for (const [campo, tipo] of [['defCalidad', 'calidad'], ['defCondicion', 'condicion']]) {
+    const antes = new Map(Object.entries(actual[campo]));
+    const despues = new Map(Object.entries(resultado[campo]));
+    for (const nombre of new Set([...antes.keys(), ...despues.keys()])) {
+      const cantidad = despues.get(nombre) ?? 0;
+      if ((antes.get(nombre) ?? 0) !== cantidad) cambios.push({ nombre, tipo, cantidad });
+    }
+  }
+  if (!cambios.length) return;
+  const catalogo = await client.query('SELECT id, nombre FROM defectos ORDER BY id');
+  for (const cambio of cambios) {
+    const exactos = catalogo.rows.filter(d => d.nombre === cambio.nombre);
+    const candidatos = exactos.length ? exactos : catalogo.rows.filter(d => normalizarNombre(d.nombre) === normalizarNombre(cambio.nombre));
+    if (candidatos.length !== 1) throw errorEdicionCaja(`El defecto "${cambio.nombre}" no tiene un identificador unico en el catalogo. Revisa Parametros.`, 409, 'DEFECTO_NO_IDENTIFICADO');
+    cambio.defectoId = candidatos[0].id;
+  }
+  // Primero todas las bajas; luego las altas, dentro de la misma transaccion.
+  for (const cambio of cambios) await client.query(`DELETE FROM caja_defectos cd USING defectos d
+    WHERE cd.caja_id=$1 AND cd.defecto_id=d.id AND cd.defecto_id=$2 AND COALESCE(cd.tipo,d.tipo)=$3`, [cajaId, cambio.defectoId, cambio.tipo]);
+  for (const cambio of cambios) if (cambio.cantidad > 0) await client.query(
+    'INSERT INTO caja_defectos (caja_id, defecto_id, cantidad, tipo) VALUES ($1, $2, $3, $4)',
+    [cajaId, cambio.defectoId, cambio.cantidad, cambio.tipo]);
+}
+app.patch('/api/procesos/colaborativo/caja/:id', autorizarEditarCajaEnCurso, async (req, res) => {
+  let client;
+  let iniciada = false;
+  try {
+    const cajaId = Number(req.params.id);
+    const procesoId = Number(req.body?.procesoId);
+    if (![cajaId, procesoId].every(id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647)) throw errorEdicionCaja('Proceso o caja no validos.');
+    const original = normalizarEdicionCaja(req.body?.original);
+    const editada = normalizarEdicionCaja(req.body?.caja);
+    client = await pool.connect();
+    await client.query('BEGIN'); iniciada = true;
+    // Mismo bloqueo de proceso que el guardado de cajas y la finalizacion.
+    await client.query('SELECT pg_advisory_xact_lock(20261007, $1)', [procesoId]);
+    const proceso = await client.query('SELECT estado FROM procesos WHERE id=$1 FOR UPDATE', [procesoId]);
+    if (!proceso.rows.length) throw errorEdicionCaja('El proceso ya no existe.', 404, 'PROCESO_CERRADO');
+    if (proceso.rows[0].estado !== 'En curso') throw errorEdicionCaja('El proceso ya no esta en curso.', 409, 'PROCESO_CERRADO');
+    const bloqueo = await client.query('SELECT id FROM cajas WHERE id=$1 AND proceso_id=$2 FOR UPDATE', [cajaId, procesoId]);
+    if (!bloqueo.rows.length) throw errorEdicionCaja('La caja ya no existe en este proceso.', 404, 'CAJA_NO_ENCONTRADA');
+    const [guardada] = await cargarCajasProcesoColaborativo(client, procesoId, cajaId);
+    if (!guardada) throw errorEdicionCaja('La caja ya no existe.', 404, 'CAJA_NO_ENCONTRADA');
+    const actual = normalizarEdicionCaja(guardada);
+    const resultado = combinarEdicionCaja(actual, original, editada);
+    const columnas = { frutos: 'frutos_evaluados', calibre: 'calibre', tempPulpa: 'temperatura_pulpa',
+      brix: 'brix', color: 'color_embalaje', observacion: 'observacion' };
+    const modificados = CAMPOS_EDICION_CAJA.filter(campo => actual[campo] !== resultado[campo]);
+    if (modificados.length) {
+      const asignaciones = modificados.map((campo, i) => `${columnas[campo]}=$${i + 1}`);
+      await client.query(`UPDATE cajas SET ${asignaciones.join(', ')} WHERE id=$${modificados.length + 1} AND proceso_id=$${modificados.length + 2}`,
+        [...modificados.map(campo => resultado[campo]), cajaId, procesoId]);
+    }
+    // ROLLBACK restaura tanto los defectos como los campos tecnicos si falla algo.
+    await persistirDefectosEditados(client, cajaId, actual, resultado);
+    const [cajaGuardada] = await cargarCajasProcesoColaborativo(client, procesoId, cajaId);
+    await client.query('COMMIT'); iniciada = false;
+    res.set('Cache-Control', 'no-store');
+    return res.json({ success: true, plantaId: PLANTA_ID, procesoId, cajaGuardada });
+  } catch (error) {
+    if (iniciada && client) await client.query('ROLLBACK').catch(() => {});
+    console.error('[EVAP] Error guardando edicion de caja:', error);
+    return res.status(error.status || 500).json({ error: error.status ? error.message : 'No se pudo guardar la caja completa. No se aplicaron cambios parciales.', code: error.code });
+  } finally { if (client) client.release(); }
+});
 app.patch('/api/procesos/colaborativo/caja/:id/observacion', async (req, res) => {
   try {
     const cajaId = Number(req.params.id);
@@ -2188,12 +2371,16 @@ app.post('/api/procesos/colaborativo/finalizar', async (req, res) => {
 // =========================================================================
 // MÉTODOS TRADICIONALES (Mantenidos por compatibilidad)
 // =========================================================================
-app.post('/api/inspecciones', async (req, res) => {
+app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin,
-      fecha, fotoLight, fotoDark, usuarioId, username, categoria } = req.body;
+      fecha, fotoLight, fotoDark, categoria } = req.body;
+    const { id: usuarioId, username } = req.usuarioCreacionProceso;
+    if (estado === 'En curso') {
+      throw Object.assign(new Error('Para abrir un proceso, usa el inicio colaborativo.'), { status: 409 });
+    }
     if (!fotoLight || !fotoDark) throw new Error('Debes ingresar las fotografías de embalaje Light y Dark antes de finalizar.');
     const expRes = await client.query('SELECT id FROM exportadoras WHERE nombre = $1', [exportadora]);
     if (expRes.rows.length === 0) throw new Error(`La exportadora "${exportadora}" no existe.`);
@@ -2218,17 +2405,17 @@ app.post('/api/inspecciones', async (req, res) => {
       const brixVal = caja.brix === '' ? null : caja.brix;
       const calibreVal = caja.calibre === '' ? null : caja.calibre;
       const tempPulpa = normalizarTempPulpaCaja(caja.tempPulpa, true);
-      const usuarioCaja = await resolverUsuarioCaja(client, caja.usuarioId || usuarioId, caja.usuario || caja.username || username);
       const cajaRes = await client.query(`
         INSERT INTO cajas (proceso_id, num_caja, frutos_evaluados, calibre, temperatura_pulpa, brix,
           color_embalaje, observacion, usuario_id, usuario_nombre)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id
       `, [procesoId, caja.numCaja || 1, frutosVal, calibreVal, tempPulpa, brixVal, caja.color,
-        normalizarObservacionCaja(caja.observacion), usuarioCaja.usuarioId, usuarioCaja.usuario]);
+        normalizarObservacionCaja(caja.observacion), usuarioId, username]);
       await guardarDefectosCaja(client, cajaRes.rows[0].id, caja);
     }
     await reasociarTemperaturasPorProceso(client, procesoId);
     await client.query('COMMIT');
+    console.info(`[EVAP] Planta ${PLANTA_ID}: usuario ${usuarioId} creó el proceso ${procesoId}`);
     res.json({ success: true, procesoId, categoria: procRes.rows[0].categoria });
   } catch (error) {
     await client.query('ROLLBACK');

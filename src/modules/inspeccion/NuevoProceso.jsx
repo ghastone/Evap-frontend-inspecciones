@@ -1,9 +1,9 @@
+// EVAP v70 - Hora inicial devuelta por el backend; mantiene multiplanta v63.
 import React, { useState, useEffect } from 'react';
 import { ChevronLeft, Users, Play, AlertTriangle } from 'lucide-react';
 
 import { API_URL } from '../../config/api.js';
 const fechaChile = () => new Intl.DateTimeFormat('es-CL', { timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date()).replaceAll('/', '-');
-const fechaIsoChile = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const fechaProceso = valor => {
   if (!valor) return fechaChile();
   const s = String(valor).slice(0, 10);
@@ -26,7 +26,7 @@ const cajaPreferidaBorrador = procesoId => {
   } catch (_) { return null; }
 };
 
-export default function NuevoProceso({ exportadoras = [], productores = [], variedades = [], procesosExistentes = [], onIniciarInspeccion, onAbrirMenu }) {
+export default function NuevoProceso({ exportadoras = [], productores = [], variedades = [], procesosExistentes = [], usuarioActual, onRenovarSesion, onIniciarInspeccion, onAbrirMenu }) {
   const [fecha] = useState(fechaChile());
   const [verificando, setVerificando] = useState(true);
   const [procesoEnCurso, setProcesoEnCurso] = useState(null);
@@ -125,9 +125,10 @@ export default function NuevoProceso({ exportadoras = [], productores = [], vari
     const targetNum = procesoEnCurso ? Number(procesoEnCurso.numProceso) : Number(numProceso);
     if (!Number.isInteger(targetNum) || targetNum < 1 || (!procesoEnCurso && esErrorNum)) return alert('Por favor verifica el N° de Proceso.');
     if (!procesoEnCurso && (!exportadoraSel || !csgSel || !variedadSel || !categoriaSel)) return alert('Completa Exportadora, CSG, Variedad y Categoría.');
+    const { tokenTemperaturas, plantaId } = usuarioActual || {};
+    if (!tokenTemperaturas || !plantaId) return onRenovarSesion();
     setCargando(true);
     try {
-      const horaActualStr = new Date().toISOString();
       const finalExportadora = procesoEnCurso ? procesoEnCurso.exportadora : exportadoraSel;
       const finalCsg = procesoEnCurso ? procesoEnCurso.csg : csgSel;
       const finalVariedad = procesoEnCurso ? procesoEnCurso.variedad : variedadSel;
@@ -137,9 +138,11 @@ export default function NuevoProceso({ exportadoras = [], productores = [], vari
       const clientIdColaborativo = obtenerClienteProceso(targetNum);
       const preferredCaja = procesoEnCurso?.id ? cajaPreferidaBorrador(procesoEnCurso.id) : null;
       const response = await fetch(`${API_URL}/api/procesos/colaborativo/iniciar`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ numProceso: targetNum, exportadora: finalExportadora, csg: finalCsg, variedad: finalVariedad, categoria: finalCategoria, fecha: fechaIsoChile(), horaInicio: horaActualStr, clientId: clientIdColaborativo, preferredCaja })
+        method: 'POST', redirect: 'error',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenTemperaturas}` },
+        body: JSON.stringify({ numProceso: targetNum, exportadora: finalExportadora, csg: finalCsg, variedad: finalVariedad, categoria: finalCategoria, clientId: clientIdColaborativo, preferredCaja, plantaId })
       });
+      if (response.status === 401) return onRenovarSesion();
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.success) {
         await cargarEstadoProcesos();
@@ -151,7 +154,7 @@ export default function NuevoProceso({ exportadoras = [], productores = [], vari
         productorNombre: finalProductor, huertoNombre: finalHuerto, procesoIdBD: data.procesoId,
         nextCajaColaborativa: calcularSiguienteCaja(data), cajasPreviasColaborativas: cajasPrevias,
         clientIdColaborativo: data.clientId || clientIdColaborativo,
-        isColaborativo: true, horaInicioAsignada: procesoEnCurso?.horaInicio || horaActualStr
+        isColaborativo: true, horaInicioAsignada: data.horaInicio ?? procesoEnCurso?.horaInicio ?? null
       });
     } catch (error) {
       console.error('Error conectando con el backend:', error);

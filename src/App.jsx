@@ -47,6 +47,13 @@ export default function App() {
   const puedeVerResumenTermico=Boolean(user);
   const puedeEliminarProcesos=tienePermiso(user,'eliminar_procesos');
   const puedeGestionarAjustes=tienePermiso(user,'gestionar_ajustes');
+  const usuarioSesionId = user?.id == null ? null : String(user.id);
+  const [renovandoSesionProceso, setRenovandoSesionProceso] = useState(false);
+  const dialogoSesionProceso = useRef(null);
+  useEffect(() => {
+    const dialogo = dialogoSesionProceso.current;
+    if (renovandoSesionProceso && dialogo && !dialogo.open) dialogo.showModal();
+  }, [renovandoSesionProceso]);
   // ================= MEMORIA PERSISTENTE DE RUTAS =================
   const [currentView, setCurrentView] = useState(() => {
     return localStorage.getItem('qc_current_view') || 'home';
@@ -160,14 +167,27 @@ export default function App() {
     }
   };
   useEffect(() => {
-    if (user) {
+    if (usuarioSesionId) {
       cargarDatosMaestros();
     }
-  }, [user]);
-  const handleLogin = (userData) => {
+  }, [usuarioSesionId]);
+  const actualizarSesion = userData => {
     setUser(userData);
     localStorage.setItem('qc_user_session', JSON.stringify(userData));
+  };
+  const handleLogin = userData => {
+    actualizarSesion(userData);
     setCurrentView('home');
+  };
+  const renovarSesionProceso = userData => {
+    if (String(userData.id) !== usuarioSesionId || (user.plantaId && userData.plantaId !== user.plantaId)) {
+      throw new Error('Ingresa con la misma cuenta y planta para continuar.');
+    }
+    if (!userData.tokenTemperaturas || !userData.plantaId) {
+      throw new Error('El servidor no devolvió una sesión de inspección válida.');
+    }
+    actualizarSesion(userData);
+    setRenovandoSesionProceso(false);
   };
   const handleLogout = () => {
     setShowDrawer(false);
@@ -256,6 +276,7 @@ export default function App() {
         {currentView === 'nuevo-proceso' && puedeCrearProceso && (
           <NuevoProceso
             usuarioActual={user}
+            onRenovarSesion={() => setRenovandoSesionProceso(true)}
             exportadoras={dbData.exportadoras}
             productores={dbData.productores}
             variedades={dbData.variedades}
@@ -270,6 +291,7 @@ export default function App() {
         {currentView === 'inspeccion' && datosProcesoActivo && (
           <InspeccionModule
             usuarioActual={user}
+            onRenovarSesion={() => setRenovandoSesionProceso(true)}
             datosProceso={datosProcesoActivo}
             onAbrirMenu={() => setShowDrawer(true)}
             onVolver={() => {
@@ -431,6 +453,22 @@ export default function App() {
         )}
         {ModalLogout}
         {ModalAdvertencia}
+        {renovandoSesionProceso && (
+          <dialog
+            ref={dialogoSesionProceso}
+            onClose={() => setRenovandoSesionProceso(false)}
+            aria-label="Renovar sesión de EVAP"
+            className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none overflow-auto border-0 bg-white p-0"
+          >
+            <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-3">
+              <p className="text-sm font-semibold text-slate-700">Ingresa con la misma cuenta para continuar en esta pantalla.</p>
+              <button type="button" onClick={() => dialogoSesionProceso.current?.close()} className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-semibold text-slate-700">
+                Volver
+              </button>
+            </div>
+            <Login onLogin={renovarSesionProceso} />
+          </dialog>
+        )}
       </div>
     );
   }

@@ -1,3 +1,4 @@
+// EVAP v70 - Horarios servidor y Chile 24 h; conserva edicion completa v69.
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Check, AlertTriangle, Menu, Users, LogOut,
@@ -5,6 +6,7 @@ import {
 } from 'lucide-react';
 import FotografiasProceso from './FotografiasProceso';
 import { API_URL } from '../../config/api.js';
+import { formatearHoraChile, fechaInstanteChile } from '../../config/horarioProceso.js';
 const SUM_CALIDAD = 'Sumatoria de calidad';
 const SUM_CONDICION = 'Sumatoria de condición';
 // Validacion del catalogo maestro de Ajustes. El snapshot del proceso solo sirve
@@ -137,6 +139,7 @@ const MetricaAcumuladaMovil = ({ etiqueta, children, claseValor = '' }) => (
 export default function InspeccionModule({
   datosProceso,
   usuarioActual,
+  onRenovarSesion,
   onFinishedInspection,
   onAbrirMenu,
   onVolver
@@ -177,7 +180,7 @@ export default function InspeccionModule({
     const base = draftInit?.cajaActual || { frutos: '100', calibre: '', tempPulpa: '', brix: '', color: '', observacion: '', defCalidad: {}, defCondicion: {} };
     return { ...base, tempPulpa: base.tempPulpa ?? '', observacion: base.observacion || '', numCaja: numCajaInicial };
   });
-  const [horaInicio, setHoraInicio] = useState(draftInit?.horaInicio || horaInicioAsignada || null);
+  const [horaInicio, setHoraInicio] = useState(isColaborativo ? (horaInicioAsignada || null) : (draftInit?.horaInicio || horaInicioAsignada || null));
   const [tabDefectos, setTabDefectos] = useState('calidad');
   const [showModalFinalizar, setShowModalFinalizar] = useState(false);
   const [showModalCancelar, setShowModalCancelar] = useState(false);
@@ -192,7 +195,16 @@ export default function InspeccionModule({
   const [usuariosEnInspeccion, setUsuariosEnInspeccion] = useState(1);
   const [usuariosProceso, setUsuariosProceso] = useState(() => [{ username: usuarioActual?.username || datosProceso?.username || 'Usuario' }]);
   const [mostrarUsuariosProceso, setMostrarUsuariosProceso] = useState(false);
-  const cajasGuardadasRef = useRef(cajas.length);
+  const operacionCajasRef = useRef(false);
+  const revisionCajasRef = useRef(0);
+  const firmaCajasServidorRef = useRef('');
+  const cajaOriginalEdicionRef = useRef(null);
+  const [guardandoEdicionCaja, setGuardandoEdicionCaja] = useState(false);
+  const iniciarOperacionCajas = () => { operacionCajasRef.current = true; revisionCajasRef.current++; };
+  const terminarOperacionCajas = () => {
+    revisionCajasRef.current++; operacionCajasRef.current = false;
+    firmaCajasServidorRef.current = ''; firmaAcumuladoEquipoRef.current = '';
+  };
   const [snapshotAcumuladoEquipo, setSnapshotAcumuladoEquipo] = useState(null);
   // Catalogo vivo exclusivo de la tarjeta Acumulado: no modifica una caja a medio llenar.
   const [parametrosAcumuladoVivo, setParametrosAcumuladoVivo] = useState(null);
@@ -257,7 +269,6 @@ export default function InspeccionModule({
       setTimeout(() => setMensajeExito(''), 4000);
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { cajasGuardadasRef.current = cajas.length; }, [cajas.length]);
   // Al abrir/unirse se vuelve a comprobar el número contra las cajas realmente guardadas.
   useEffect(() => {
     if (!isColaborativo || !procesoIdBD) return;
@@ -308,12 +319,7 @@ export default function InspeccionModule({
             const dark = prev.dark || Boolean(data.fotoDark);
             return prev.light === light && prev.dark === dark ? prev : { light, dark };
           });
-          const totalServidor = Number(data.cajasGuardadas);
-          if (Number.isInteger(totalServidor) && totalServidor >= 0 && totalServidor !== cajasGuardadasRef.current) {
-            const detalleRes = await fetch(`${API_URL}/api/procesos/colaborativo/activo-detalle`, { cache: 'no-store' });
-            const detalle = await detalleRes.json().catch(() => ({}));
-            if (detalleRes.ok && Array.isArray(detalle.cajas) && Number(detalle.id) === Number(procesoIdBD)) setCajas(detalle.cajas);
-          }
+
         }
         if (res.status === 404 || (res.ok && data.estado && data.estado !== 'En curso')) marcarProcesoCerradoRemotamente(data.estado || 'Finalizado');
       } catch (_) {}
@@ -325,13 +331,14 @@ export default function InspeccionModule({
     return () => { activo = false; clearInterval(timer); document.removeEventListener('visibilitychange', handleVisibility); };
   }, [isColaborativo, procesoIdBD, API_URL]); // eslint-disable-line react-hooks/exhaustive-deps
   // Acumulado colaborativo: exactamente las mismas fuentes que DashboardLiveView.
-  // NO se actualiza `cajas`: su estado queda reservado para edición/guardado local.
+  // Las cajas persistidas se sincronizan por contenido, sin tocar el borrador de edicion.
   useEffect(() => {
     if (!isColaborativo || !procesoIdBD) return;
     let vigente = true;
     let consultando = false;
     const consultarAcumuladoEquipo = async () => {
-      if (consultando || document.visibilityState === 'hidden' || finalizandoLocalRef.current) return;
+      if (consultando || document.visibilityState === 'hidden' || finalizandoLocalRef.current || operacionCajasRef.current) return;
+      const revisionConsulta = revisionCajasRef.current;
       consultando = true;
       try {
         const [resProceso, resLive] = await Promise.all([
@@ -343,11 +350,16 @@ export default function InspeccionModule({
           resProceso.json(),
           resLive.ok ? resLive.json() : Promise.resolve({ status: 'waiting', sessions: [] })
         ]);
-        if (!vigente || !procesoActivo?.numProceso || procesoActivo.status === 'waiting') return;
+        if (!vigente || operacionCajasRef.current || revisionConsulta !== revisionCajasRef.current || finalizandoLocalRef.current || !procesoActivo?.numProceso || procesoActivo.status === 'waiting') return;
         // Evitar que una respuesta tardía muestre un proceso de otra inspección.
         if (Number(procesoActivo.id) !== Number(procesoIdBD) ||
             Number(procesoActivo.numProceso) !== Number(numProceso)) return;
         const cajasGuardadas = Array.isArray(procesoActivo.cajas) ? procesoActivo.cajas : [];
+        const firmaGuardadas = JSON.stringify(cajasGuardadas);
+        if (firmaGuardadas !== firmaCajasServidorRef.current) {
+          firmaCajasServidorRef.current = firmaGuardadas;
+          setCajas(cajasGuardadas);
+        }
         const sesiones = Array.isArray(live?.sessions)
           ? live.sessions : (live?.numProceso ? [live] : []);
         const sesionesProceso = sesiones.filter(s =>
@@ -502,7 +514,7 @@ export default function InspeccionModule({
       fetch(`${API_URL}/api/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clearClientId: liveClientIdRef.current }), keepalive: true }).catch(() => {});
     };
   }, [API_URL]);
-  const registrarInicioProceso = () => { if (!horaInicio) setHoraInicio(new Date().toISOString()); };
+  const registrarInicioProceso = () => { if (!isColaborativo && !horaInicio) setHoraInicio(new Date().toISOString()); };
   const actualizarDefecto = (tipo, def, valor) => {
     registrarInicioProceso();
     const val = valor === '' ? '' : Math.max(0, parseInt(valor) || 0);
@@ -542,7 +554,7 @@ export default function InspeccionModule({
   };
   // 🔥 NUEVA LÓGICA DE GUARDADO EN TIEMPO REAL CAJA POR CAJA
   const guardarCaja = async () => {
-    if (procesoCerradoRemotamente || anulandoCaja || cancelandoProceso || guardandoCaja) return;
+    if (procesoCerradoRemotamente || anulandoCaja || cancelandoProceso || guardandoCaja || operacionCajasRef.current || cajaEnEdicion) return;
     if (!parametrosListos) return alert("Los parámetros de calificación aún no están disponibles.");
     if (!headerCompleto) return alert("Completa Muestra, Calibre, Temp pulpa (°C), Color de embalaje y °Brix.");
     const brixVal = parseFloat(cajaActual.brix);
@@ -552,7 +564,7 @@ export default function InspeccionModule({
     const usuarioCajaNombre=usuarioActual?.username||datosProceso?.username||'Usuario';
     const cajaConUsuario={...cajaActual,usuarioId:usuarioCajaId,usuario:usuarioCajaNombre};
     if (isColaborativo && procesoIdBD) {
-      setGuardandoCaja(true);
+      iniciarOperacionCajas(); setGuardandoCaja(true);
       try {
         const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -561,7 +573,7 @@ export default function InspeccionModule({
         const data = await res.json();
         if (res.ok && data.success) {
           // Solo después de guardar analizamos nuevamente las cajas de BD y creamos la siguiente caja visible.
-          setCajas(prev => [...prev, data.cajaGuardada]);
+          setCajas(prev => prev.some(c => String(c.id) === String(data.cajaGuardada.id)) ? prev : [...prev, data.cajaGuardada]);
           await prepararSiguienteCaja(data.nextCajaVisual || data.nextCaja);
           setMensajeExito('Caja guardada correctamente en el orden de registro.');
           setTimeout(() => { setMensajeExito(''); }, 2500);
@@ -574,7 +586,7 @@ export default function InspeccionModule({
         console.error(e);
         alert("Error de conexión. La caja NO fue marcada como guardada. Reintenta cuando vuelva la conexión para evitar pérdida de datos.");
       } finally {
-        setGuardandoCaja(false);
+        terminarOperacionCajas(); setGuardandoCaja(false);
       }
     } else {
       // Flujo Offline Tradicional (Si no hay red al inicio o proceso manual)
@@ -585,64 +597,103 @@ export default function InspeccionModule({
     }
   };
   const abrirModalEdicionCaja = (caja, index) => {
+    if (!caja || operacionCajasRef.current || guardandoCaja || procesoCerradoRemotamente) return;
     const copia = JSON.parse(JSON.stringify(caja));
-    copia.defCalidad = sincronizarMapa(copia.defCalidad, nombresCalidad);
-    copia.defCondicion = sincronizarMapa(copia.defCondicion, nombresCondicion);
+    // Mantener tambien defectos historicos que ya no figuran en Ajustes.
+    copia.defCalidad = { ...crearMapaDefectos(nombresCalidad), ...copia.defCalidad };
+    copia.defCondicion = { ...crearMapaDefectos(nombresCondicion), ...copia.defCondicion };
+    cajaOriginalEdicionRef.current = JSON.parse(JSON.stringify(copia));
     setCajaEnEdicion(copia);
     setCajaIndexEdicion(index);
     setTabDefectosEdicion('calidad');
   };
+  const cerrarModalEdicionCaja = () => {
+    if (operacionCajasRef.current) return;
+    cajaOriginalEdicionRef.current = null;
+    setCajaEnEdicion(null); setCajaIndexEdicion(null);
+  };
   const handleEdicionCampo = (campo, valor) => setCajaEnEdicion(prev => ({ ...prev, [campo]: valor }));
   const handleEdicionDefecto = (tipoDef, def, valor) => { const val = valor === '' ? '' : Math.max(0, parseInt(valor) || 0); setCajaEnEdicion(prev => ({ ...prev, [tipoDef]: { ...prev[tipoDef], [def]: val } })); };
+  const datosEdicionCaja = caja => ({
+    frutos: caja.frutos ?? '', calibre: caja.calibre ?? '', tempPulpa: caja.tempPulpa ?? null,
+    brix: caja.brix ?? '', color: caja.color ?? '', observacion: caja.observacion ?? '',
+    defCalidad: caja.defCalidad || {}, defCondicion: caja.defCondicion || {}
+  });
+  const actualizarCajaConfirmada = (id, caja) => {
+    const actualizar = lista => lista.map(c => !c._enVivo && String(c.id) === String(id) ? caja : c);
+    setCajas(prev => actualizar(prev));
+    setSnapshotAcumuladoEquipo(prev => prev && Number(prev.procesoId) === Number(procesoIdBD)
+      ? { ...prev, cajasGuardadas: actualizar(prev.cajasGuardadas), cajas: actualizar(prev.cajas) } : prev);
+  };
   const guardarCambiosCajaEditada = async () => {
+    const original = cajaOriginalEdicionRef.current;
+    if (!cajaEnEdicion || !original || operacionCajasRef.current || procesoCerradoRemotamente) return;
     const valorEdicion = cajaEnEdicion.tempPulpa;
     const tempPulpaEdicion = leerTempPulpa(valorEdicion);
     if (valorEdicion != null && String(valorEdicion).trim() !== '' && tempPulpaEdicion === null) {
       return alert('Temp pulpa debe ser un número válido en °C (hasta dos decimales).');
     }
-    // No se obliga a completar retroactivamente registros anteriores a esta versión.
-    const tempAnterior = cajas[cajaIndexEdicion]?.tempPulpa;
+    const tempAnterior = original.tempPulpa;
     if (tempAnterior != null && String(tempAnterior).trim() !== '' && tempPulpaEdicion === null) {
       return alert('La caja ya tiene Temp pulpa registrada. Ingresa un valor antes de aplicar cambios.');
     }
     const brixVal = parseFloat(cajaEnEdicion.brix);
-    if (!isNaN(brixVal) && brixVal > 30) { if (!window.confirm(`El valor de °Brix (${brixVal}) es mayor a 30. ¿Es correcto?`)) return; }
+    if (!isNaN(brixVal) && brixVal > 30 && !window.confirm(`El valor de °Brix (${brixVal}) es mayor a 30. ¿Es correcto?`)) return;
     let cajaActualizada = { ...cajaEnEdicion, tempPulpa: tempPulpaEdicion, observacion: String(cajaEnEdicion.observacion || '').slice(0, 60) };
-    if (isColaborativo && cajaActualizada.id) {
+    if (isColaborativo) {
+      if (!procesoIdBD || !cajaActualizada.id) return alert('No se pudo identificar la caja guardada. Vuelve a abrir el proceso.');
+      const plantaId = usuarioActual?.plantaId;
+      const token = usuarioActual?.tokenTemperaturas;
+      if (!['MAQ', 'ROS'].includes(plantaId) || !token) return alert('Vuelve a iniciar sesión para habilitar la edición de cajas guardadas.');
+      iniciarOperacionCajas(); setGuardandoEdicionCaja(true);
       try {
-        const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja/${cajaActualizada.id}/observacion`, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ observacion: cajaActualizada.observacion, tempPulpa: cajaActualizada.tempPulpa })
+        const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja/${cajaActualizada.id}`, {
+          method: 'PATCH', cache: 'no-store', redirect: 'error',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ plantaId, procesoId: procesoIdBD, original: datosEdicionCaja(original), caja: datosEdicionCaja(cajaActualizada) })
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) return alert(data.error || 'No fue posible actualizar la observación de la caja.');
-        cajaActualizada = { ...cajaActualizada, observacion: data.observacion || '', tempPulpa: data.tempPulpa ?? null };
+        if (!res.ok || data.success !== true || data.plantaId !== plantaId || Number(data.procesoId) !== Number(procesoIdBD) || Number(data.cajaGuardada?.id) !== Number(cajaActualizada.id)) {
+          return alert(data.error || 'No se confirmó el guardado completo. Verifica que el backend este actualizado a v69.');
+        }
+        cajaActualizada = data.cajaGuardada;
+        actualizarCajaConfirmada(cajaActualizada.id, cajaActualizada);
       } catch (error) {
         console.error(error);
-        return alert('No fue posible sincronizar la observación con el servidor.');
+        return alert('No se recibió confirmación del servidor. Los cambios siguen abiertos; reintenta o verifica la caja antes de cerrar.');
+      } finally {
+        terminarOperacionCajas(); setGuardandoEdicionCaja(false);
       }
+    } else {
+      setCajas(prev => prev.map(c => String(c.id) === String(cajaActualizada.id) ? cajaActualizada : c));
     }
-    const nuevasCajas = [...cajas]; nuevasCajas[cajaIndexEdicion] = cajaActualizada;
-    setCajas(nuevasCajas); setCajaEnEdicion(null); setCajaIndexEdicion(null);
-    setMensajeExito('Caja actualizada correctamente'); setTimeout(() => setMensajeExito(''), 2500);
+    cerrarModalEdicionCaja();
+    setMensajeExito('Caja actualizada correctamente'); setTimeout(() => { setMensajeExito(''); }, 2500);
   };
-  const eliminarCajaGuardada = async index => {
-    const caja = cajas[index];
-    if (!caja || !window.confirm(`¿Seguro que deseas eliminar la Caja ${index + 1}?`)) return;
-    if (isColaborativo && caja.id) {
+  const eliminarCajaGuardada = async () => {
+    const caja = cajaEnEdicion;
+    if (!caja || operacionCajasRef.current || procesoCerradoRemotamente || !window.confirm(`¿Seguro que deseas eliminar la Caja ${caja.numCaja || Number(cajaIndexEdicion) + 1}?`)) return;
+    if (isColaborativo) {
+      if (!caja.id || !procesoIdBD) return alert('No se pudo identificar la caja guardada.');
+      iniciarOperacionCajas(); setGuardandoEdicionCaja(true);
       try {
-        const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja/${caja.id}`, { method: 'DELETE' });
+        const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja/${caja.id}`, { method: 'DELETE', redirect: 'error' });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) return alert(data.error || 'No fue posible eliminar la caja.');
+        if (!res.ok || !data.success) return alert(data.error || 'No fue posible eliminar la caja.');
+        const filtrar = lista => lista.filter(c => c._enVivo || String(c.id) !== String(caja.id));
+        setCajas(prev => filtrar(prev));
+        setSnapshotAcumuladoEquipo(prev => prev && Number(prev.procesoId) === Number(procesoIdBD)
+          ? { ...prev, cajasGuardadas: filtrar(prev.cajasGuardadas), cajas: filtrar(prev.cajas) } : prev);
       } catch (error) {
         console.error(error);
-        return alert('No fue posible sincronizar la eliminación con el servidor.');
-      }
+        return alert('No fue posible confirmar la eliminación con el servidor.');
+      } finally { terminarOperacionCajas(); setGuardandoEdicionCaja(false); }
+    } else {
+      const filtradas = cajas.filter(c => String(c.id) !== String(caja.id));
+      setCajas(filtradas);
+      setCajaActual(prev => ({ ...prev, numCaja: filtradas.length + 1 }));
     }
-    const filtradas = cajas.filter((_, i) => i !== index);
-    setCajas(filtradas);
-    if (!isColaborativo) setCajaActual(prev => ({ ...prev, numCaja: filtradas.length + 1 }));
-    setCajaEnEdicion(null); setCajaIndexEdicion(null);
+    cerrarModalEdicionCaja();
     setMensajeExito('Caja eliminada correctamente.'); setTimeout(() => setMensajeExito(''), 2200);
   };
   // Anula solo el formulario de caja sin guardar ni borrar registros de otras cajas.
@@ -833,10 +884,6 @@ export default function InspeccionModule({
     const cajaActualConUsuario={...cajaActual,usuarioId:usuarioCajaId,usuario:usuarioCajaNombre};
     let cajasFinales=headerCompleto?[...cajas,cajaActualConUsuario]:[...cajas];
     if (cajasFinales.length === 0 && (!isColaborativo || cajasParaFinalizar.length === 0)) return alert("No hay cajas evaluadas para finalizar el proceso.");
-    const horaFinCalculada = new Date().toISOString();
-    const fechaExactaChile = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit'
-    }).format(new Date());
     try {
       if (isColaborativo && procesoIdBD) {
         let forzarFinalizacion = false;
@@ -870,7 +917,7 @@ export default function InspeccionModule({
         const finalizar = async forzar => {
           const res = await fetch(`${API_URL}/api/procesos/colaborativo/finalizar`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ procesoId: procesoIdBD, estadoGlobal: notaFinalizacion, horaFin: horaFinCalculada, clientId: liveClientIdRef.current, forzar })
+            body: JSON.stringify({ procesoId: procesoIdBD, estadoGlobal: notaFinalizacion, clientId: liveClientIdRef.current, forzar })
           });
           return { res, data: await res.json().catch(() => ({})) };
         };
@@ -894,14 +941,20 @@ export default function InspeccionModule({
           alert(`Error finalizando el proceso: ${cierre.data.error || 'Error desconocido.'}`);
         }
       } else {
+        const { tokenTemperaturas, plantaId } = usuarioActual || {};
+        if (!tokenTemperaturas || !plantaId) return onRenovarSesion();
         const payload = {
           numProceso, exportadora: exportadoraSel, csg: csgSel, variedad: variedadSel,
           estado: notaFinalizacion, cajas: cajasFinales, productor: productorNombre, huerto: huertoNombre,
-          horaInicio, horaFin: horaFinCalculada, fecha: fechaExactaChile, fotoLight: fotoLightLocal, fotoDark: fotoDarkLocal, usuarioId: usuarioActual?.id || datosProceso?.usuarioId || null, username: usuarioActual?.username || datosProceso?.username || 'Usuario'
+          horaInicio, fecha: fechaInstanteChile(horaInicio) || fechaInstanteChile(new Date()),
+          fotoLight: fotoLightLocal, fotoDark: fotoDarkLocal, plantaId
         };
         const response = await fetch(`${API_URL}/api/inspecciones`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+          method: 'POST', redirect: 'error',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenTemperaturas}` },
+          body: JSON.stringify(payload)
         });
+        if (response.status === 401) return onRenovarSesion();
         if (response.ok) {
           await fetch(`${API_URL}/api/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
           limpiarBorrador(); setShowModalExitoGuardado(true);
@@ -1019,7 +1072,7 @@ export default function InspeccionModule({
                 </p>
                 {horaInicio ? (
                   <span className="text-[#ea580c] font-bold bg-[#ffedd5] px-2 py-0.5 rounded-md border border-[#fed7aa] whitespace-nowrap text-xs shadow-sm">
-                    INICIO: {new Date(horaInicio).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    INICIO: {formatearHoraChile(horaInicio) || '-'}
                   </span>
                 ) : (
                   <span className="text-[#64748b] font-bold bg-[#f1f5f9] px-2 py-0.5 rounded-md border border-[#e2e8f0] whitespace-nowrap text-[10px] pulse-badge">
@@ -1152,8 +1205,8 @@ export default function InspeccionModule({
               >
                 <option value="" disabled>Seleccionar caja...</option>
                 {cajas.map((c, idx) => (
-                  <option key={idx} value={idx}>
-                    Caja {idx + 1} - {c.calibre || 'Sin Calibre'} ({c.frutos} fr. - {c.tempPulpa == null || c.tempPulpa === '' ? 'Sin Temp pulpa' : `${String(c.tempPulpa).replace('.', ',')}°C`} - {c.brix ? `${c.brix}°Bx` : 'Sin Bx'})
+                  <option key={c.id ?? idx} value={idx}>
+                    Caja {c.numCaja || idx + 1} - {c.calibre || 'Sin Calibre'} ({c.frutos} fr. - {c.tempPulpa == null || c.tempPulpa === '' ? 'Sin Temp pulpa' : `${String(c.tempPulpa).replace('.', ',')}°C`} - {c.brix ? `${c.brix}°Bx` : 'Sin Bx'})
                   </option>
                 ))}
               </select>
@@ -1351,26 +1404,26 @@ export default function InspeccionModule({
         <div className="fixed inset-0 z-50 bg-[#0f172a]/60 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in-up">
           <div className="bg-[#ffffff] rounded-2xl shadow-[0_20px_25px_-5px_rgba(0,0,0,0.1)] w-full max-w-4xl max-h-[90vh] overflow-y-auto p-5 md:p-8 flex flex-col gap-4 border border-[#e2e8f0] relative custom-scrollbar">
             <div className="flex justify-between items-center border-b border-[#f1f5f9] pb-3">
-              <h3 className="font-black text-[#0f172a] text-base md:text-xl tracking-tight">Corrigiendo Caja {Number(cajaIndexEdicion) + 1}</h3>
-              <button onClick={() => setCajaEnEdicion(null)} className="p-1.5 rounded-lg bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#64748b] hover:text-[#0f172a] transition-colors"><X className="w-5 h-5" /></button>
+              <h3 className="font-black text-[#0f172a] text-base md:text-xl tracking-tight">Corrigiendo Caja {cajaEnEdicion.numCaja || Number(cajaIndexEdicion) + 1}</h3>
+              <button onClick={cerrarModalEdicionCaja} disabled={guardandoEdicionCaja} className="p-1.5 rounded-lg bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#64748b] hover:text-[#0f172a] transition-colors"><X className="w-5 h-5" /></button>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4 p-4 border-b border-[#f1f5f9]">
-              <div><label className="text-xs font-semibold text-[#475569] block mb-1">Muestra (frutos)</label><input type="number" value={cajaEnEdicion.frutos ?? ''} onChange={(e) => handleEdicionCampo('frutos', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
+              <div><label className="text-xs font-semibold text-[#475569] block mb-1">Muestra (frutos)</label><input disabled={guardandoEdicionCaja} type="number" value={cajaEnEdicion.frutos ?? ''} onChange={(e) => handleEdicionCampo('frutos', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
               <div>
                 <label className="text-xs font-semibold text-[#475569] block mb-1">Calibre</label>
-                <select value={cajaEnEdicion.calibre ?? ''} onChange={(e) => handleEdicionCampo('calibre', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select>
+                <select disabled={guardandoEdicionCaja} value={cajaEnEdicion.calibre ?? ''} onChange={(e) => handleEdicionCampo('calibre', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select>
               </div>
               <div>
                 <label className="text-xs font-semibold text-[#475569] block mb-1">Temp pulpa (°C)</label>
-                <input type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5"
+                <input disabled={guardandoEdicionCaja} type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5"
                   value={cajaEnEdicion.tempPulpa ?? ''} onChange={(e) => manejarCambioTempPulpa(e, true)}
                   className="w-full h-9 rounded-lg border border-[#cbd5e1] bg-white px-2 text-center text-sm font-semibold outline-none focus:border-[#ea580c]" />
               </div>
               <div>
                 <label className="text-xs font-semibold text-[#475569] block mb-1">Color</label>
-                <select value={cajaEnEdicion.color ?? ''} onChange={(e) => handleEdicionCampo('color', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select>
+                <select disabled={guardandoEdicionCaja} value={cajaEnEdicion.color ?? ''} onChange={(e) => handleEdicionCampo('color', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select>
               </div>
-              <div><label className="text-xs font-semibold text-[#475569] block mb-1">° Brix</label><input type="text" inputMode="decimal" value={cajaEnEdicion.brix ?? ''} onChange={(e) => manejarCambioBrix(e, true)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
+              <div><label className="text-xs font-semibold text-[#475569] block mb-1">° Brix</label><input disabled={guardandoEdicionCaja} type="text" inputMode="decimal" value={cajaEnEdicion.brix ?? ''} onChange={(e) => manejarCambioBrix(e, true)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
             </div>
             <div className="flex border-b border-[#f1f5f9] mt-2">
               <button type="button" onClick={() => setTabDefectosEdicion('calidad')} className={`flex-1 pb-2 font-bold text-[13px] md:text-sm transition-all ${tabDefectosEdicion === 'calidad' ? 'tab-indicator text-[#ea580c]' : 'border-b-[2.5px] border-transparent text-[#64748b] hover:text-[#0f172a]'}`}>Defectos de Calidad</button>
@@ -1378,12 +1431,12 @@ export default function InspeccionModule({
             </div>
             {tabDefectosEdicion === 'calidad' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2 max-h-[250px] overflow-y-auto custom-scrollbar pt-2">
-                {defectosCalidad.map(param => { const def = param.nombre; return <div key={def} className="flex justify-between items-center p-1 border-b border-[#f1f5f9]"><span className="text-[13px] md:text-sm font-medium text-[#334155]">{def}</span><input type="number" value={cajaEnEdicion.defCalidad?.[def] || ''} onChange={(e) => handleEdicionDefecto('defCalidad', def, e.target.value)} className="w-14 h-9 border border-[#cbd5e1] rounded-lg text-center font-semibold text-sm outline-none focus:border-[#ea580c]" /></div>; })}
+                {defectosCalidad.map(param => { const def = param.nombre; return <div key={def} className="flex justify-between items-center p-1 border-b border-[#f1f5f9]"><span className="text-[13px] md:text-sm font-medium text-[#334155]">{def}</span><input disabled={guardandoEdicionCaja} type="number" value={cajaEnEdicion.defCalidad?.[def] || ''} onChange={(e) => handleEdicionDefecto('defCalidad', def, e.target.value)} className="w-14 h-9 border border-[#cbd5e1] rounded-lg text-center font-semibold text-sm outline-none focus:border-[#ea580c]" /></div>; })}
               </div>
             )}
             {tabDefectosEdicion === 'condicion' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2 max-h-[250px] overflow-y-auto custom-scrollbar pt-2">
-                {defectosCondicion.map(param => { const def = param.nombre; return <div key={def} className="flex justify-between items-center p-1 border-b border-[#f1f5f9]"><span className="text-[13px] md:text-sm font-medium text-[#334155]">{def}</span><input type="number" value={cajaEnEdicion.defCondicion?.[def] || ''} onChange={(e) => handleEdicionDefecto('defCondicion', def, e.target.value)} className="w-14 h-9 border border-[#cbd5e1] rounded-lg text-center font-semibold text-sm outline-none focus:border-[#e11d48]" /></div>; })}
+                {defectosCondicion.map(param => { const def = param.nombre; return <div key={def} className="flex justify-between items-center p-1 border-b border-[#f1f5f9]"><span className="text-[13px] md:text-sm font-medium text-[#334155]">{def}</span><input disabled={guardandoEdicionCaja} type="number" value={cajaEnEdicion.defCondicion?.[def] || ''} onChange={(e) => handleEdicionDefecto('defCondicion', def, e.target.value)} className="w-14 h-9 border border-[#cbd5e1] rounded-lg text-center font-semibold text-sm outline-none focus:border-[#e11d48]" /></div>; })}
               </div>
             )}
             <div className="pt-3 mt-1 border-t border-[#f1f5f9]">
@@ -1391,13 +1444,13 @@ export default function InspeccionModule({
                 <label className="text-xs font-semibold text-[#475569]">Observación caja <span className="font-normal text-[#94a3b8]">(opcional)</span></label>
                 <span className="text-[10px] font-semibold text-[#94a3b8]">{String(cajaEnEdicion.observacion || '').length}/60</span>
               </div>
-              <input type="text" maxLength={60} value={cajaEnEdicion.observacion || ''} onChange={(e) => handleEdicionCampo('observacion', e.target.value.slice(0, 60))} placeholder="Observación breve de esta caja" className="w-full h-9 px-3 font-medium text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-colors" />
+              <input disabled={guardandoEdicionCaja} type="text" maxLength={60} value={cajaEnEdicion.observacion || ''} onChange={(e) => handleEdicionCampo('observacion', e.target.value.slice(0, 60))} placeholder="Observación breve de esta caja" className="w-full h-9 px-3 font-medium text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-colors" />
             </div>
             <div className="flex justify-between items-center pt-4 border-t border-[#f1f5f9] mt-2">
-              <button onClick={() => eliminarCajaGuardada(cajaIndexEdicion)} className="flex items-center gap-1.5 px-4 py-2 bg-[#fef2f2] text-[#e11d48] hover:bg-[#ffe4e6] font-semibold rounded-lg text-sm transition-colors"><Trash2 className="w-4 h-4" /> Eliminar caja</button>
+              <button onClick={eliminarCajaGuardada} disabled={guardandoEdicionCaja} className="flex items-center gap-1.5 px-4 py-2 bg-[#fef2f2] text-[#e11d48] hover:bg-[#ffe4e6] font-semibold rounded-lg text-sm transition-colors"><Trash2 className="w-4 h-4" /> Eliminar caja</button>
               <div className="flex gap-3">
-                <button onClick={() => setCajaEnEdicion(null)} className="px-5 py-2 bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a] font-semibold rounded-lg text-sm transition-colors">Cancelar</button>
-                <button onClick={guardarCambiosCajaEditada} className="px-6 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-semibold rounded-lg text-sm transition-colors flex items-center gap-2 shadow-sm"><Check className="w-4 h-4" /> Aplicar cambios</button>
+                <button onClick={cerrarModalEdicionCaja} disabled={guardandoEdicionCaja} className="px-5 py-2 bg-[#f1f5f9] text-[#475569] hover:bg-[#e2e8f0] hover:text-[#0f172a] font-semibold rounded-lg text-sm transition-colors">Cancelar</button>
+                <button onClick={guardarCambiosCajaEditada} disabled={guardandoEdicionCaja || Boolean(procesoCerradoRemotamente)} className="px-6 py-2 bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-semibold rounded-lg text-sm transition-colors flex items-center gap-2 shadow-sm"><Check className="w-4 h-4" /> {guardandoEdicionCaja ? 'Guardando...' : 'Aplicar cambios'}</button>
               </div>
             </div>
           </div>
