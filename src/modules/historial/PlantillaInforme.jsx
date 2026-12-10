@@ -1,9 +1,11 @@
+// EVAP v70 - HORARIO CHILE 24 H (conserva grafico BRIX v68).
 // EVAP v68 - GRAFICO BRIX HTML ESTABLE EN VISTA PREVIA Y PDF
 // EVAP v44 - OBSERVACIONES COHERENTES CON EL ESTADO Y LAS SUMATORIAS
 // Conserva los parámetros vigentes de v42 y el PDF móvil de v43.
 import React, { useEffect, useState } from 'react';
 
 import { API_URL } from '../../config/api.js';
+import { fechaCivilTexto, fechaInstanteChile, rangoHorarioChile } from '../../config/horarioProceso.js';
 
 const STOPWORDS_OBS=new Set(['de','del','la','las','el','los','un','una','unos','unas','en','con','por','para','y','o','a','al','se','que','muy','caja','cajas','fruta','presenta','presentan','observa','observan','aprecia','aprecian','detecta','detectan']);
 const normalizarObs=texto=>String(texto||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9ñ\s]/gi,' ').replace(/\s+/g,' ').trim();
@@ -76,33 +78,7 @@ const formatearNombre = (texto) => {
 
 };
 
-// ================= CORRECCIÓN BUG HORA =================
-
-const formatearHora = (horaIsoStr) => {
-
-  if (!horaIsoStr) return null;
-
-  try {
-
-    const d = new Date(horaIsoStr);
-
-    if (isNaN(d.getTime())) return null;
-
-    // Al guardar en PostgreSQL sin TimeZone, Node sumó horas extra al enviarla al navegador.
-
-    // Para revertirlo y mostrar la hora real, restamos el desfase exacto del navegador local.
-
-    d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
-
-    return d.toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit', hour12: true });
-
-  } catch (e) {
-
-    return null;
-
-  }
-
-};
+// EVAP v70: sin ajustes manuales de offset. Se usa el contrato UTC de la API.
 
 // ================= COMPONENTE ENCABEZADO DE MÓDULO =================
 
@@ -329,33 +305,13 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
   const huerto = formatearNombre(huertoRaw);
 
-  let fechaStr = '-';
-
-  const fechaRaw = datos.created_at || datos.createdAt || datos.fecha || datos.fecha_creacion || datos.date;
-
-  if (fechaRaw) {
-
-    try {
-
-      const d = new Date(fechaRaw);
-
-      if (!isNaN(d.getTime())) {
-
-        fechaStr = `${String(d.getDate()).padStart(2, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${d.getFullYear()}`;
-
-      }
-
-    } catch (e) {}
-
-  }
-
-  // === GENERACIÓN DEL FORMATO DE HORA (Inicio - Fin) ===
-
-  const inicioStr = formatearHora(datos.horaInicio);
-
-  const finStr = formatearHora(datos.horaFin);
-
-  const horaInspeccion = (inicioStr && finStr) ? `${inicioStr} - ${finStr}` : '-';
+  const fechaFallback = datos.horaInicio || datos.created_at || datos.createdAt || datos.fecha_creacion || datos.date;
+  const fechaStr = fechaCivilTexto(datos.fecha) || fechaCivilTexto(fechaInstanteChile(fechaFallback)) || fechaCivilTexto(fechaFallback) || '-';
+  const rangoHorario = rangoHorarioChile(datos.horaInicio, datos.horaFin);
+  const horaInspeccion = rangoHorario.texto;
+  const notaHorario = rangoHorario.inconsistente ? 'Revisar horario registrado'
+    : [Number(datos.revisionReapertura) > 0 ? 'Retomado' : '',
+       rangoHorario.dias > 0 ? `Fin +${rangoHorario.dias} día${rangoHorario.dias === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ');
 
   // 2. CÁLCULO DE DATOS MATEMÁTICOS
   const cajas = Array.isArray(datos.cajas) ? datos.cajas : [];
@@ -655,7 +611,8 @@ const PlantillaInforme = React.forwardRef(({ datos, parametros: parametrosProp, 
 
             <p className="text-[9px] text-slate-400 uppercase tracking-wider font-black mb-0.5">Hora Inspección</p>
 
-            <p className="font-bold text-xs text-slate-700 truncate">{horaInspeccion}</p>
+            <p className="font-bold text-xs text-slate-700 whitespace-nowrap" title={`${rangoHorario.fechaInicio || '-'} / ${rangoHorario.fechaFin || '-'}`}>{horaInspeccion}</p>
+            {notaHorario && <p className="text-[9px] font-medium text-slate-500 leading-tight">{notaHorario}</p>}
 
           </div>
 

@@ -1,3 +1,4 @@
+// EVAP v70 - HISTORIAL Y EXCEL: HORARIO CHILE 24 H (conserva v68).
 // EVAP v68 - PDF: CAPTURA DEL GRAFICO BRIX HTML SIN DIMENSIONAMIENTO AUXILIAR
 // EVAP v65 - EDITOR DE CAJAS MOVIL Y REAPERTURA DE PROCESOS
 // EVAP v45 - VISOR TÁCTIL SIN BARRA DE ZOOM Y PDF OPTIMIZADO CON LA MISMA CALIDAD
@@ -14,6 +15,7 @@ import html2canvas from 'html2canvas-pro';
 import PlantillaInforme, { parametrosCalificacionCompletos } from './PlantillaInforme';
 import FotografiasProceso from '../inspeccion/FotografiasProceso';
 import { API_URL } from '../../config/api.js';
+import { formatearHoraChile, fechaInstanteChile, fechaCivilTexto } from '../../config/horarioProceso.js';
 
 // Clasificación comercial del proceso, independiente de la calificación A1/A2/A3.
 const CATEGORIAS_PROCESO = ['CAT-1', 'CAT 1,5', 'COMERCIAL'];
@@ -902,33 +904,11 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   // ==========================================
   const obtenerFechaProceso = (proc) => {
     if (!proc) return { texto: 'Sin fecha', valorFiltro: '' };
-    if (proc.fecha) {
-      try {
-        const f = new Date(proc.fecha);
-        if (!isNaN(f.getTime())) {
-          const dia = String(f.getUTCDate()).padStart(2, '0');
-          const mes = String(f.getUTCMonth() + 1).padStart(2, '0');
-          const anio = f.getUTCFullYear();
-          return { texto: `${dia}-${mes}-${anio}`, valorFiltro: `${anio}-${mes}-${dia}` };
-        }
-      } catch(e) {}
-    }
+    const civil = fechaCivilTexto(proc.fecha);
+    if (civil) return { texto: civil, valorFiltro: civil.split('-').reverse().join('-') };
     const fallback = proc.horaInicio || proc.created_at || proc.createdAt || proc.fecha_creacion || proc.date;
-    if (fallback) {
-      try {
-        const d = new Date(fallback);
-        if (!isNaN(d.getTime())) {
-          const texto = new Intl.DateTimeFormat('es-CL', {
-            timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: 'numeric'
-          }).format(d).replace(/\//g, '-');
-          const valorFiltro = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit'
-          }).format(d);
-          return { texto, valorFiltro };
-        }
-      } catch(e) {}
-    }
-    return { texto: 'Sin fecha', valorFiltro: '' };
+    const fecha = fechaInstanteChile(fallback);
+    return fecha ? { texto: fechaCivilTexto(fecha), valorFiltro: fecha } : { texto: 'Sin fecha', valorFiltro: '' };
   };
   const obtenerParametrosProceso = (proceso, parametrosOverride) => {
     // El snapshot original se conserva en el proceso, pero la evaluación de
@@ -1541,13 +1521,6 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       };
       const contar = valores => Object.entries(valores || {}).reduce((suma, [nombre, cantidad]) =>
         nombre === SUM_CALIDAD || nombre === SUM_CONDICION ? suma : suma + (parseInt(cantidad, 10) || 0), 0);
-      const formatearHoraChile = valor => {
-        if (!valor) return '';
-        const fecha = new Date(valor);
-        return Number.isNaN(fecha.getTime()) ? '' : new Intl.DateTimeFormat('es-CL', {
-          timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hour12: false,
-        }).format(fecha);
-      };
       procesosOrdenados.forEach(proceso => {
         const cajasProceso = Array.isArray(proceso.cajas) ? proceso.cajas : [];
         const fechaProceso = obtenerFechaProceso(proceso).texto;
@@ -1562,6 +1535,8 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
           convertirNumero(metricas.promLight), convertirNumero(metricas.promDark),
           formatearHoraChile(proceso.horaInicio), formatearHoraChile(proceso.horaFin),
           convertirNumero(proceso.id) ?? '',
+          fechaCivilTexto(fechaInstanteChile(proceso.horaInicio)), fechaCivilTexto(fechaInstanteChile(proceso.horaFin)),
+          Number(proceso.revisionReapertura ?? 0),
         ]);
         cajasProceso.forEach((caja, indice) => {
           const totalCalidad = contar(caja.defCalidad);
@@ -1594,7 +1569,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       const libro = crearLibroExcelHistorial([
         {
           nombre: 'Procesos',
-          encabezados: ['N° proceso', 'Fecha', 'Estado', 'Calificación', 'Exportadora', 'CSG', 'Productor', 'Huerto', 'Variedad', 'Cajas', 'Frutos evaluados', '% Exportable', '% Calidad', '% Condición', 'SS Light (°Bx)', 'SS Dark (°Bx)', 'Hora inicio', 'Hora fin', 'ID BD'],
+          encabezados: ['N° proceso', 'Fecha', 'Estado', 'Calificación', 'Exportadora', 'CSG', 'Productor', 'Huerto', 'Variedad', 'Cajas', 'Frutos evaluados', '% Exportable', '% Calidad', '% Condición', 'SS Light (°Bx)', 'SS Dark (°Bx)', 'Hora inicio', 'Hora fin', 'ID BD', 'Fecha inicio', 'Fecha fin', 'Reaperturas'],
           filas: registrosProcesos,
         },
         {
@@ -1709,14 +1684,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     if (valor <= 85) return 'bg-amber-500';
     return 'bg-emerald-500';
   };
-  const horaProcesoMovil = valor => {
-    if (!valor) return '';
-    const fecha = new Date(valor);
-    if (Number.isNaN(fecha.getTime())) return '';
-    return new Intl.DateTimeFormat('es-CL', {
-      timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hour12: false,
-    }).format(fecha);
-  };
+  const horaProcesoMovil = formatearHoraChile;
   const hayFiltrosAvanzados = Boolean(filtroTemporada || filtroVariedad || filtroFecha || filtroCalificacion);
   const limpiarFiltrosMoviles = () => {
     setFiltroTemporada('');
