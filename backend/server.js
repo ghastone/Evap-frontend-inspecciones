@@ -56,6 +56,28 @@ if (process.argv.includes('--verificar-config')) {
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
+const formatoFechaProcesoChile = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/Santiago', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
+function fechaProcesoParaGuardar(fecha, instante, respaldo) {
+  const fechaRecibida = typeof fecha === 'string' ? fecha.trim() : fecha;
+  if (fechaRecibida) return fechaRecibida;
+
+  let momento = instante;
+  if (typeof instante === 'string') {
+    const texto = instante.trim().replace(' ', 'T');
+    // Los instantes de v70 sin sufijo de zona representan UTC.
+    const esInstante = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(texto);
+    const conZona = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(texto);
+    momento = esInstante ? new Date(conZona ? texto : texto + 'Z') : null;
+  }
+
+  const referencia = momento instanceof Date && Number.isFinite(momento.getTime()) ? momento : respaldo;
+  const partes = Object.fromEntries(formatoFechaProcesoChile.formatToParts(referencia).map(parte => [parte.type, parte.value]));
+  return `${partes.year}-${partes.month}-${partes.day}`;
+}
+
 // CATEGORIAS COMERCIALES DEL PROCESO - persistentes en PostgreSQL.
 // No representan calificaciones de calidad A1, A2, etc.
 const CATEGORIAS_PROCESO = new Set(['CAT-1', 'CAT 1,5', 'COMERCIAL']);
@@ -1926,6 +1948,7 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
       if (!huertoRes.rows.length) throw new Error(`El huerto con CSG "${csg}" no existe.`);
       const parametrosSnapshot = await obtenerParametros(client);
       const categoriaNueva = validarCategoriaProceso(categoria);
+      const inicioServidor = new Date();
       const insertRes = await client.query(`
         INSERT INTO procesos
           (num_proceso, exportadora_id, huerto_id, variedad_id, estado, hora_inicio,
@@ -1933,7 +1956,7 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
         VALUES ($1, $2, $3, $4, 'En curso', $5, $6, $7::jsonb, $8)
         RETURNING id, categoria, hora_inicio AT TIME ZONE 'UTC' AS "horaInicio"
       `, [numero, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
-        new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), categoriaNueva]);
+        inicioServidor.toISOString(), fechaProcesoParaGuardar(fecha, inicioServidor), JSON.stringify(parametrosSnapshot), categoriaNueva]);
       procesoId = insertRes.rows[0].id;
       horaInicio = insertRes.rows[0].horaInicio;
       categoriaRegistrada = insertRes.rows[0].categoria;
@@ -2396,6 +2419,7 @@ app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
     if (huertoRes.rows.length === 0) throw new Error(`El huerto con CSG "${csg}" no existe.`);
     const parametrosSnapshot = await obtenerParametros(client);
     const categoriaNueva = validarCategoriaProceso(categoria);
+    const cierreServidor = new Date();
     const procRes = await client.query(`
       INSERT INTO procesos (
         num_proceso, exportadora_id, huerto_id, variedad_id, estado,
@@ -2404,7 +2428,8 @@ app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
       RETURNING id, categoria
     `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id,
       varRes.rows[0].id, estado || 'Aprobado', horaInicio || null,
-      new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), fotoLight, fotoDark, categoriaNueva]);
+      cierreServidor.toISOString(), fechaProcesoParaGuardar(fecha, horaInicio, cierreServidor),
+      JSON.stringify(parametrosSnapshot), fotoLight, fotoDark, categoriaNueva]);
     const procesoId = procRes.rows[0].id;
     for (const caja of cajas) {
       const frutosVal = caja.frutos === '' ? 0 : caja.frutos;

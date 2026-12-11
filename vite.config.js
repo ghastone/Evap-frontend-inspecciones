@@ -1,12 +1,32 @@
+import { networkInterfaces } from 'node:os'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import obfuscatorPlugin from 'vite-plugin-javascript-obfuscator'
 
-export default defineConfig({
+const IPS_LAN_EVAP = ['192.168.0.10', '192.168.10.10']
+
+function hostDesarrollo() {
+  const ipsDelEquipo = new Set(
+    Object.values(networkInterfaces())
+      .flatMap(interfaces => interfaces ?? [])
+      .filter(interfaz => interfaz.family === 'IPv4' && !interfaz.internal)
+      .map(interfaz => interfaz.address)
+  )
+
+  return IPS_LAN_EVAP.find(ip => ipsDelEquipo.has(ip)) ?? '127.0.0.1'
+}
+
+export default defineConfig(({ command, isPreview }) => ({
   server: {
-    host: '127.0.0.1'
+    host: command === 'serve' && !isPreview ? hostDesarrollo() : '127.0.0.1',
+    port: 5173,
+    strictPort: true,
+    allowedHosts: [
+      'evap.maq.goldanda.cl',
+      'evap.ros.goldanda.cl'
+    ]
   },
   plugins: [
     tailwindcss(), // Plugin nativo de Tailwind v4
@@ -21,8 +41,8 @@ export default defineConfig({
         description: 'Sistema de control de calidad para planta',
         theme_color: '#1E293B',
         background_color: '#F8FAFC',
-        display: 'standalone', 
-        orientation: 'landscape', 
+        display: 'standalone',
+        orientation: 'landscape',
         icons: [
           {
             src: '/icon-192x192.png',
@@ -60,4 +80,4 @@ export default defineConfig({
       }
     })
   ]
-})
+}))
