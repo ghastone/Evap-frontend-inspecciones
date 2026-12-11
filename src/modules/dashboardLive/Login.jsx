@@ -81,7 +81,7 @@ async function consultarPlanta(signal) {
   return { plantaId, plantaNombre: NOMBRES_PLANTA[plantaId] };
 }
 
-export default function Login({ onLogin }) {
+export default function Login({ onLogin, usuarioEsperado = null }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -151,12 +151,19 @@ export default function Login({ onLogin }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         // Se conserva el contrato y el tratamiento de espacios del backend actual.
-        body: JSON.stringify({ username: username.trim(), password: password.trim() }),
+        body: JSON.stringify({ username: username.trim(), password: password.trim(),
+          ...(usuarioEsperado ? {
+            usuarioIdEsperado: usuarioEsperado.id,
+            plantaIdEsperada: String(usuarioEsperado.plantaId ?? usuarioEsperado.planta_id ?? '').trim().toUpperCase()
+          } : {}) }),
       }, controller.signal);
       if (controller.signal.aborted) return;
       if (response.ok && data.success === true) {
         if (!data.user || typeof data.user !== 'object' || Array.isArray(data.user)) {
           throw new Error('El servidor confirmó el acceso, pero no devolvió los datos del usuario.');
+        }
+        if (!data.user.tokenTemperaturas || data.user.plantaId !== plantaConfirmada.plantaId) {
+          throw new Error('El backend no devolvio una sesion valida para esta planta.');
         }
         // App.jsx sigue recibiendo exactamente el objeto de usuario del backend.
         onLogin(data.user);
@@ -348,7 +355,7 @@ export default function Login({ onLogin }) {
 
       {/* INDICADOR DE VERSIÓN (Esquina inferior derecha) */}
       <div className="absolute bottom-3 right-4 z-20 text-[10px] text-slate-400/80 font-black tracking-widest uppercase select-none">
-        beta 6.3
+        beta 7.0
       </div>
 
     </div>

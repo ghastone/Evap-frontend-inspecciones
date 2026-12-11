@@ -1241,7 +1241,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
     const { nombresCalidad, nombresCondicion } = obtenerCatalogoProceso(proceso);
     const cajasNormalizadas = listaCajas.map((c, i) => ({
       numCaja: i + 1,
-      frutos: c?.frutos ?? '100', calibre: c?.calibre || '', tempPulpa: c?.tempPulpa ?? '', color: c?.color || '', brix: c?.brix ?? '', observacion: c?.observacion || '', usuarioId: c?.usuarioId || null, usuario: nombreUsuarioCaja(c),
+      frutos: c?.frutos ?? '100', calibre: c?.calibre || '', tempPulpa: c?.tempPulpa ?? '', color: c?.color || '', brix: c?.brix ?? '', peso: c?.peso ?? '', observacion: c?.observacion || '', usuarioId: c?.usuarioId || null, usuario: nombreUsuarioCaja(c),
       defCalidad: completarMapa(c?.defCalidad, nombresCalidad),
       defCondicion: completarMapa(c?.defCondicion, nombresCondicion)
     }));
@@ -1255,7 +1255,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       variedad: proceso.variedad || '',
       categoria: categoriaOriginal,
       cajas: cajasNormalizadas.length ? cajasNormalizadas : [{
-        numCaja: 1, esNuevaCaja: true, frutos: '100', calibre: '', tempPulpa: '', color: '', brix: '', observacion: '', usuarioId: usuarioId || null, usuario: usuarioNombre || 'Edición historial',
+        numCaja: 1, esNuevaCaja: true, frutos: '100', calibre: '', tempPulpa: '', color: '', brix: '', peso: '', observacion: '', usuarioId: usuarioId || null, usuario: usuarioNombre || 'Edición historial',
         defCalidad: crearMapaDefectos(nombresCalidad), defCondicion: crearMapaDefectos(nombresCondicion)
       }]
     });
@@ -1369,6 +1369,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
   };
   const handleCajaCampoModalChange = (campo, valor) => {
     if (cajaIndexEditandoModal === null) return;
+    if (campo === 'peso' && valor !== '' && (!/^\d+$/.test(valor) || Number(valor) > 2147483647)) return;
     setProcesoEnEdicion(prev => {
       const nuevasCajas = [...prev.cajas];
       nuevasCajas[cajaIndexEditandoModal] = {
@@ -1401,7 +1402,7 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
       const { nombresCalidad, nombresCondicion } = obtenerCatalogoProceso(prev);
       nuevoIndex = listaPrev.length;
       const nuevaCaja = {
-        numCaja: listaPrev.length + 1, esNuevaCaja: true, frutos: '100', calibre: '', tempPulpa: '', color: '', brix: '', observacion: '', usuarioId: usuarioId || null, usuario: usuarioNombre || 'Edición historial',
+        numCaja: listaPrev.length + 1, esNuevaCaja: true, frutos: '100', calibre: '', tempPulpa: '', color: '', brix: '', peso: '', observacion: '', usuarioId: usuarioId || null, usuario: usuarioNombre || 'Edición historial',
         defCalidad: crearMapaDefectos(nombresCalidad), defCondicion: crearMapaDefectos(nombresCondicion)
       };
       return { ...prev, cajas: [...listaPrev, nuevaCaja] };
@@ -2566,12 +2567,13 @@ export default function HistorialProcesosView({ onVerResumen, onAbrirMenu = null
             </div>
             <div data-evap-editor-scroll="true" tabIndex={0} aria-label="Parámetros y defectos de la caja" className="flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar pr-1 focus:outline-none" style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}>
               <div className="flex flex-col gap-4 md:gap-5 pb-1">
-            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 md:gap-4 bg-slate-50 p-3 md:p-4 rounded-2xl border border-slate-200/80">
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-3 md:gap-4 bg-slate-50 p-3 md:p-4 rounded-2xl border border-slate-200/80">
               <div><label className="text-xs font-bold text-slate-700 block mb-1">Muestra (frutos)</label><input type="number" value={cajaEditandoModal.frutos ?? ''} onChange={(e) => handleCajaCampoModalChange('frutos', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
               <div><label className="text-xs font-bold text-slate-700 block mb-1">Calibre</label><select value={cajaEditandoModal.calibre ?? ''} onChange={(e) => handleCajaCampoModalChange('calibre', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select></div>
               <div><label className="text-xs font-bold text-slate-700 block mb-1">Temp pulpa (°C)</label><input type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5" value={cajaEditandoModal.tempPulpa ?? ''} onChange={(e) => handleCajaCampoModalChange('tempPulpa', e.target.value)} className="w-full h-10 rounded-xl border border-slate-300 bg-white px-3 text-center text-[16px] md:text-sm font-bold outline-none focus:border-[#E96008]" /></div>
               <div><label className="text-xs font-bold text-slate-700 block mb-1">Color Embalaje</label><select value={cajaEditandoModal.color ?? ''} onChange={(e) => handleCajaCampoModalChange('color', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-xs bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select></div>
-              <div className="col-span-2 lg:col-span-1"><label className="text-xs font-bold text-slate-700 block mb-1">° Brix (Sólidos)</label><input type="number" step="0.1" value={cajaEditandoModal.brix ?? ''} onChange={(e) => handleCajaCampoModalChange('brix', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
+              <div><label className="text-xs font-bold text-slate-700 block mb-1">° Brix (Sólidos)</label><input type="number" step="0.1" value={cajaEditandoModal.brix ?? ''} onChange={(e) => handleCajaCampoModalChange('brix', e.target.value)} className="min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm bg-white border border-slate-300 rounded-xl outline-none focus:border-[#E96008]" /></div>
+              <div><label htmlFor="peso-historial" className="text-xs font-bold text-slate-700 block mb-1">Peso</label><input id="peso-historial" type="text" inputMode="numeric" pattern="[0-9]*" maxLength={10} value={cajaEditandoModal.peso ?? ''} onChange={(e) => handleCajaCampoModalChange('peso', e.target.value)} title="Rango recomendado: 2000–5500. Se permite guardar fuera del rango." className={`min-w-0 w-full h-10 text-center font-bold text-[16px] md:text-sm border rounded-xl outline-none focus:border-[#E96008] ${cajaEditandoModal.peso != null && cajaEditandoModal.peso !== '' && (Number(cajaEditandoModal.peso) < 2000 || Number(cajaEditandoModal.peso) > 5500) ? 'bg-[#fef3c7] border-[#facc15] text-[#854d0e]' : 'bg-white border-slate-300'}`} /></div>
             </div>
             <div className="flex border-b border-slate-200">
               <button type="button" onClick={() => setTabDefectosModal('calidad')} className={`flex-1 py-3 font-extrabold text-xs md:text-sm border-b-2 transition-all ${tabDefectosModal === 'calidad' ? 'border-[#E96008] text-[#E96008] bg-orange-50/50 rounded-t-xl' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>Defectos de Calidad</button>

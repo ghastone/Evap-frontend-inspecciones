@@ -83,13 +83,28 @@ async function validarPlantaSesion(sesion, signal) {
   if (plantaGuardada !== plantaApi) {
     throw new Error(`La sesión guardada es de ${NOMBRES_PLANTA.get(plantaGuardada)} y la API informó ${NOMBRES_PLANTA.get(plantaApi)}. Vuelve a iniciar sesión.`);
   }
-  return { ...sesion, plantaId: plantaApi, plantaNombre: NOMBRES_PLANTA.get(plantaApi) };
+  // No confundir una planta correcta con un usuario autenticado.
+  const token = sesion.tokenTemperaturas;
+  if (!token) throw Object.assign(new Error('Debes renovar tu sesion.'), { code: 'SESION_INVALIDA' });
+  const verificacion = await fetch(`${API_URL}/api/sesion`, {
+    cache: 'no-store', redirect: 'error', signal,
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  const resultado = await verificacion.json().catch(() => null);
+  if (verificacion.status === 401 && resultado?.code === 'SESION_INVALIDA')
+    throw Object.assign(new Error('Tu sesion ya no esta vigente.'), { code: 'SESION_INVALIDA' });
+  if (!verificacion.ok || resultado?.success !== true || !resultado.user)
+    throw new Error(`No se pudo verificar la sesion (HTTP ${verificacion.status}). Revisa el backend.`);
+  if (String(resultado.user.id) !== String(sesion.id) || resultado.user.plantaId !== plantaApi)
+    throw new Error('La identidad o planta del token no coincide con la sesion guardada.');
+  return { ...resultado.user, tokenTemperaturas: token, caducaSesion: resultado.caduca };
 }
 
 export default function App() {
   const [user, setUser] = useState(null);
   const [sesionGuardada, setSesionGuardada] = useState(leerSesionGuardada);
   const [errorValidacionPlanta, setErrorValidacionPlanta] = useState('');
+  const [requiereRenovarGuardada, setRequiereRenovarGuardada] = useState(false);
   const [intentoValidacionPlanta, setIntentoValidacionPlanta] = useState(0);
 
   useEffect(() => {
@@ -101,11 +116,13 @@ export default function App() {
     validarPlantaSesion(sesionGuardada, controlador.signal)
       .then(sesionValidada => {
         if (!activa) return;
+        localStorage.setItem('qc_user_session', JSON.stringify(sesionValidada));
         setUser(sesionValidada);
         setSesionGuardada(null);
       })
       .catch(error => {
         if (!activa) return;
+        if (error.code === 'SESION_INVALIDA') { setRequiereRenovarGuardada(true); return; }
         const mensaje = controlador.signal.aborted
           ? 'La verificación de planta tardó demasiado. Intenta nuevamente.'
           : error instanceof TypeError
@@ -211,7 +228,7 @@ export default function App() {
     setVistaPendiente(null);
     localStorage.removeItem('dashboardLive');
     localStorage.removeItem('inspeccionActiva');
-    sessionStorage.clear();
+    // El descarte de un proceso no debe borrar toda la sesion del navegador.
     fetch(`${API_URL}/api/live`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -263,6 +280,48 @@ export default function App() {
     actualizarSesion(userData);
     setCurrentView('home');
   };
+  // Verificar la sesion real ante un 401: si el token sigue vigente, el
+  // problema puede ser el proxy u otra version del endpoint, no la clave.
+  const renovacionEnCurso = useRef(false);
+  const sesionActualRef = useRef(user);
+  const cerrandoSesionRef = useRef(false);
+  const [cerrandoSesion, setCerrandoSesion] = useState(false);
+  sesionActualRef.current = user;
+  const solicitarRenovacionProceso = async () => {
+    if (renovacionEnCurso.current || renovandoSesionProceso || cerrandoSesionRef.current) return;
+    renovacionEnCurso.current = true;
+    const original = user;
+    const sigueMismaSesion = () => !cerrandoSesionRef.current && sesionActualRef.current === original;
+    try {
+      const reciente = leerSesionGuardada();
+      const candidato = reciente?.tokenTemperaturas &&
+        String(reciente.id) === usuarioSesionId && reciente.plantaId === original?.plantaId
+        ? reciente : original;
+      if (candidato?.tokenTemperaturas) {
+        const controlador = new AbortController();
+        const tiempo = setTimeout(() => controlador.abort(), 10000);
+        try {
+          const valida = await validarPlantaSesion(candidato, controlador.signal);
+          if (!sigueMismaSesion()) return;
+          if (valida.tokenTemperaturas !== original?.tokenTemperaturas &&
+              leerSesionGuardada()?.tokenTemperaturas === candidato.tokenTemperaturas) {
+            actualizarSesion(valida);
+            alert('Sesión recuperada. Reintenta la operación; tus datos siguen disponibles.');
+          } else {
+            alert('Tu sesión está vigente, pero la operación fue rechazada. Reintenta; si persiste, revisa la versión del backend y el proxy /api.');
+          }
+          return;
+        } catch (error) {
+          if (!sigueMismaSesion()) return;
+          if (error.code !== 'SESION_INVALIDA') {
+            alert('No se pudo verificar la sesión. Comprueba la conexión y reintenta.');
+            return;
+          }
+        } finally { clearTimeout(tiempo); }
+      }
+      if (sigueMismaSesion()) setRenovandoSesionProceso(true);
+    } finally { renovacionEnCurso.current = false; }
+  };
   const renovarSesionProceso = userData => {
     if (String(userData.id) !== usuarioSesionId || (user.plantaId && userData.plantaId !== user.plantaId)) {
       throw new Error('Ingresa con la misma cuenta y planta para continuar.');
@@ -280,10 +339,33 @@ export default function App() {
     }
     setMostrarConfirmacionLogout(true);
   };
-  const confirmarLogout = () => {
-    setMostrarConfirmacionLogout(false); localStorage.clear(); sessionStorage.clear();
+  const confirmarLogout = async () => {
+    if (cerrandoSesionRef.current) return;
+    cerrandoSesionRef.current = true;
+    setCerrandoSesion(true);
+    sesionActualRef.current = null;
+    const token = user?.tokenTemperaturas;
+    if (token) {
+      const controlador = new AbortController();
+      const tiempo = setTimeout(() => controlador.abort(), 5000);
+      try {
+        const respuesta = await fetch(`${API_URL}/api/sesion/cerrar`, {
+          method: 'POST', cache: 'no-store', redirect: 'error',
+          headers: { Authorization: `Bearer ${token}` }, signal: controlador.signal
+        });
+        if (!respuesta.ok) throw new Error('No se confirmo el cierre de la sesion.');
+      } catch (error) {
+        console.warn('[EVAP] Cierre de sesion solo local:', error);
+        alert('Se cerrara la sesion en este equipo, pero el servidor no confirmo su revocacion.');
+      } finally { clearTimeout(tiempo); }
+    }
+    setMostrarConfirmacionLogout(false);
+    localStorage.clear(); sessionStorage.clear();
     fetch(`${API_URL}/api/live`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).catch(err=>console.log('Live limpiado (Logout)',err));
     setUser(null); setCurrentView('home'); setIsCollapsed(false); setShowAjustes(false); setDashboardsAbierto(true); setShowDrawer(false); setDatosProcesoActivo(null);
+    setRenovandoSesionProceso(false);
+    cerrandoSesionRef.current = false;
+    setCerrandoSesion(false);
   };
   const ModalLogout = mostrarConfirmacionLogout ? (
     <div className="fixed inset-0 z-[1100] bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center p-4 animate-fade-in">
@@ -294,8 +376,8 @@ export default function App() {
           <p className="mt-1.5 text-[13px] leading-relaxed text-slate-500">{vistasProtegidas.includes(currentView)?'Tienes una inspección abierta. Al cerrar sesión se descartarán los cambios que no hayas guardado.':'¿Deseas cerrar tu sesión actual?'}</p>
         </div>
         <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex gap-3">
-          <button type="button" onClick={()=>setMostrarConfirmacionLogout(false)} className="flex-1 h-10 rounded-xl border border-slate-200 bg-white text-slate-600 text-[12px] font-bold hover:bg-slate-100 transition-colors">Cancelar</button>
-          <button type="button" onClick={confirmarLogout} className="flex-1 h-10 rounded-xl bg-[#E96008] hover:bg-[#D95707] text-white text-[12px] font-bold shadow-sm transition-colors">Cerrar sesión</button>
+          <button type="button" onClick={()=>setMostrarConfirmacionLogout(false)} disabled={cerrandoSesion} className="flex-1 h-10 rounded-xl border border-slate-200 bg-white text-slate-600 text-[12px] font-bold hover:bg-slate-100 transition-colors">Cancelar</button>
+          <button type="button" onClick={confirmarLogout} disabled={cerrandoSesion} className="flex-1 h-10 rounded-xl bg-[#E96008] hover:bg-[#D95707] text-white text-[12px] font-bold shadow-sm transition-colors">{cerrandoSesion ? 'Cerrando...' : 'Cerrar sesión'}</button>
         </div>
       </div>
     </div>
@@ -327,6 +409,41 @@ export default function App() {
       </div>
     </div>
   ) : null;
+  if (sesionGuardada && requiereRenovarGuardada) {
+    // No desmontar/descartar el borrador de una inspeccion por vencimiento real.
+    const recuperarSesionGuardada = userData => {
+      if (String(userData.id) !== String(sesionGuardada.id) ||
+          normalizarPlanta(userData.plantaId) !== normalizarPlanta(sesionGuardada.plantaId ?? sesionGuardada.planta_id) ||
+          !userData.tokenTemperaturas) throw new Error('Ingresa con la misma cuenta y planta para recuperar tu sesion.');
+      actualizarSesion(userData);
+      setRequiereRenovarGuardada(false);
+      setSesionGuardada(null);
+    };
+    const cambiarCuenta = () => {
+      if (datosProcesoActivo && !window.confirm('Hay una inspección asociada a la cuenta anterior. ¿Cambiar de usuario y descartar sus datos locales sin guardar? Las cajas guardadas se conservan.')) return;
+      if (datosProcesoActivo) {
+        const { procesoIdBD, numProceso } = datosProcesoActivo;
+        if (procesoIdBD) localStorage.removeItem(`draft_inspeccion_colab_${procesoIdBD}`);
+        if (numProceso) {
+          localStorage.removeItem(`draft_inspeccion_${numProceso}`);
+          localStorage.removeItem(`evap_collab_client_${numProceso}`);
+        }
+      }
+      localStorage.removeItem('qc_user_session');
+      sessionStorage.clear();
+      setRequiereRenovarGuardada(false);
+      setSesionGuardada(null);
+      setDatosProcesoActivo(null);
+      setCurrentView('home');
+    };
+    return <>
+      <div className="flex flex-wrap items-center justify-center gap-3 bg-amber-50 px-4 py-3 text-center text-sm font-semibold text-amber-800">
+        <span role="status">Tu sesión anterior venció o ya no está disponible. Ingresa con la misma cuenta para conservar tu trabajo.</span>
+        <button type="button" onClick={cambiarCuenta} className="rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-semibold">Cambiar de usuario</button>
+      </div>
+      <Login onLogin={recuperarSesionGuardada} usuarioEsperado={sesionGuardada} />
+    </>;
+  }
   if (sesionGuardada) {
     const reintentarValidacionPlanta = () => {
       setErrorValidacionPlanta('');
@@ -395,7 +512,7 @@ export default function App() {
         {currentView === 'nuevo-proceso' && puedeCrearProceso && (
           <NuevoProceso
             usuarioActual={user}
-            onRenovarSesion={() => setRenovandoSesionProceso(true)}
+            onRenovarSesion={solicitarRenovacionProceso}
             exportadoras={dbData.exportadoras}
             productores={dbData.productores}
             variedades={dbData.variedades}
@@ -410,7 +527,7 @@ export default function App() {
         {currentView === 'inspeccion' && datosProcesoActivo && (
           <InspeccionModule
             usuarioActual={user}
-            onRenovarSesion={() => setRenovandoSesionProceso(true)}
+            onRenovarSesion={solicitarRenovacionProceso}
             datosProceso={datosProcesoActivo}
             onAbrirMenu={() => setShowDrawer(true)}
             onVolver={() => {
@@ -421,7 +538,6 @@ export default function App() {
             onFinishedInspection={(num) => {
               localStorage.removeItem('dashboardLive');
               localStorage.removeItem('inspeccionActiva');
-              sessionStorage.clear();
               cargarDatosMaestros();
               setCurrentView('historial');
               setIsCollapsed(true);
@@ -585,7 +701,7 @@ export default function App() {
                 Volver
               </button>
             </div>
-            <Login onLogin={renovarSesionProceso} />
+            <Login onLogin={renovarSesionProceso} usuarioEsperado={user} />
           </dialog>
         )}
       </div>

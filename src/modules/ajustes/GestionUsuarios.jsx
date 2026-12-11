@@ -14,6 +14,35 @@ const verificarPlanta = async () => {
   if (esperada && esperada !== id) throw new Error(`El sitio corresponde a ${PLANTAS[esperada]}, pero el backend informa ${PLANTAS[id]}.`);
   return { id, nombre: PLANTAS[id] };
 };
+// EVAP v72: usar la sesion vigente solo para solicitudes a la API de usuarios.
+// La autorizacion efectiva y el rol se verifican siempre en el backend.
+async function fetchUsuarios(ruta, plantaId, opciones = {}) {
+  let sesion;
+  try {
+    sesion = JSON.parse(localStorage.getItem('qc_user_session') || 'null');
+  } catch {
+    throw new Error('Tu sesion no es valida. Vuelve a iniciar sesion.');
+  }
+  if (!sesion || sesion.plantaId !== plantaId ||
+      typeof sesion.tokenTemperaturas !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(sesion.tokenTemperaturas)) {
+    throw new Error('Inicia sesion nuevamente en esta planta para gestionar usuarios.');
+  }
+  const headers = new Headers(opciones.headers || {});
+  headers.set('Authorization', `Bearer ${sesion.tokenTemperaturas}`);
+  const respuesta = await fetch(ruta, {
+    ...opciones,
+    headers,
+    credentials: 'omit',
+    cache: 'no-store',
+    redirect: 'error'
+  });
+  if (respuesta.status === 401 || respuesta.status === 403) {
+    const datos = await respuesta.json().catch(() => ({}));
+    throw new Error(datos.error || datos.message || 'No tienes una sesion de administrador valida.');
+  }
+  return respuesta;
+}
 export default function GestionUsuarios() {
   const [usuarios, setUsuarios] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -44,7 +73,7 @@ export default function GestionUsuarios() {
     setPlanta(null);
     try {
       const identidad = await verificarPlanta();
-      const response = await fetch(`${API_URL}/api/usuarios`, { cache: 'no-store' });
+      const response = await fetchUsuarios(`${API_URL}/api/usuarios`, identidad.id);
       if (!response.ok) throw new Error('No fue posible cargar los usuarios del servidor.');
       const data = await response.json();
       if (!Array.isArray(data)) throw new Error('La respuesta del servidor no contiene una lista de usuarios válida.');
@@ -120,7 +149,7 @@ export default function GestionUsuarios() {
       const endpoint = isEditing ? `${API_URL}/api/usuarios/${formData.id}` : `${API_URL}/api/usuarios`;
       const payload = { username: formData.username.trim(), role: formData.role, permisos: formData.permisos };
       if (formData.password.trim()) payload.password = formData.password.trim();
-      const response = await fetch(endpoint, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const response = await fetchUsuarios(endpoint, identidad.id, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         throw new Error(data.message || data.error || 'No se pudo guardar el usuario.');
@@ -142,7 +171,7 @@ export default function GestionUsuarios() {
     try {
       const identidad = await verificarPlanta();
       if (identidad.id !== planta.id) throw new Error('Cambió la planta del servidor. Recarga los usuarios antes de continuar.');
-      const response = await fetch(`${API_URL}/api/usuarios/${id}`, { method: 'DELETE' });
+      const response = await fetchUsuarios(`${API_URL}/api/usuarios/${encodeURIComponent(id)}`, identidad.id, { method: 'DELETE' });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         throw new Error(data.message || data.error || 'Error al intentar eliminar el usuario.');

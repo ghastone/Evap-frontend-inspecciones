@@ -93,11 +93,20 @@ function validarCategoriaProceso(valor) {
 }
 
 const app = express();
+// EVAP v72: cabeceras basicas sin cambiar el formato de las respuestas.
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  next();
+});
 const origenesCors = String(process.env.EVAP_CORS_ORIGENES || '').split(',').map(x => x.trim()).filter(Boolean);
 app.use(cors(origenesCors.length ? {
   origin: (origin, callback) => callback(null, !origin || origenesCors.includes(origin)),
   credentials: true
 } : undefined));
+// CORS se procesa primero, incluida la preconsulta de Authorization en LAN.
+// Verificar la sesion antes de interpretar cuerpos JSON en estas rutas.
+app.use('/api/usuarios', autorizarAdministracionUsuarios);
 app.use(express.json({ limit: '12mb' }));
 const pool = new Pool({
   user: process.env.DB_USER,
@@ -107,34 +116,71 @@ const pool = new Pool({
   port: process.env.DB_PORT,
 });
 
-// SEGURIDAD: credenciales temporales para eliminar temperaturas (12 h),
-// emitidas solo después de un inicio de sesión correcto y vinculadas a esta planta.
-// No se requiere otro módulo JS ni un cambio del esquema PostgreSQL.
+// EVAP v71: sesiones opacas de 12 h persistidas por planta. Solo se guarda
+// SHA-256 del token, nunca el token original ni la contrasena en esta tabla.
 const SESION_TEMPERATURAS_MS = 12 * 60 * 60 * 1000;
 const COOKIE_SESION_TEMPERATURAS = 'evap_temp_sesion';
 const COOKIE_SESION_FOTOS = 'evap_fotos_sesion';
 const MAX_SESIONES_TEMPERATURAS = 5000;
-const sesionesEliminarTemperaturas = new Map();
+let tablaSesionesPromesa = null;
 function hashTokenTemperaturas(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
-function limpiarSesionesEliminarTemperaturas() {
-  const ahora = Date.now();
-  for (const [clave, sesion] of sesionesEliminarTemperaturas) {
-    if (ahora >= sesion.caduca) sesionesEliminarTemperaturas.delete(clave);
+function asegurarTablaSesiones() {
+  if (!tablaSesionesPromesa) {
+    tablaSesionesPromesa = pool.query(`
+      CREATE TABLE IF NOT EXISTS evap_sesiones (
+        token_hash VARCHAR(64) PRIMARY KEY,
+        usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        planta_id VARCHAR(3) NOT NULL CHECK (planta_id IN ('MAQ','ROS')),
+        huella_clave VARCHAR(64) NOT NULL,
+        caduca TIMESTAMPTZ NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_evap_sesiones_planta_caduca
+        ON evap_sesiones(planta_id, caduca);
+    `).catch(error => { tablaSesionesPromesa = null; throw error; });
   }
-  while (sesionesEliminarTemperaturas.size > MAX_SESIONES_TEMPERATURAS) {
-    sesionesEliminarTemperaturas.delete(sesionesEliminarTemperaturas.keys().next().value);
-  }
+  return tablaSesionesPromesa;
 }
-function emitirTokenTemperaturas(usuarioId) {
+async function revocarSesionTemperaturas(clave) {
+  await asegurarTablaSesiones();
+  await pool.query('DELETE FROM evap_sesiones WHERE token_hash=$1 AND planta_id=$2', [clave, PLANTA_ID]);
+}
+async function obtenerSesionTemperaturas(clave) {
+  await asegurarTablaSesiones();
+  const { rows } = await pool.query(`
+    SELECT s.usuario_id AS "usuarioId", s.planta_id AS "plantaId",
+           s.caduca, s.huella_clave, u.password
+      FROM evap_sesiones s JOIN usuarios u ON u.id=s.usuario_id
+     WHERE s.token_hash=$1 AND s.planta_id=$2 AND s.caduca > NOW()
+  `, [clave, PLANTA_ID]);
+  const fila = rows[0];
+  if (!fila) return null;
+  // Un cambio de contrasena invalida sesiones previas, incluso tras reinicios.
+  if (hashTokenTemperaturas(fila.password) !== fila.huella_clave) {
+    await revocarSesionTemperaturas(clave);
+    return null;
+  }
+  return { usuarioId: fila.usuarioId, plantaId: fila.plantaId, caduca: new Date(fila.caduca).getTime() };
+}
+async function emitirTokenTemperaturas(usuarioId, claveVerificada) {
   const id = Number(usuarioId);
-  if (!Number.isSafeInteger(id) || id < 1) throw new Error('No se puede crear sesión sin un usuario válido.');
-  limpiarSesionesEliminarTemperaturas();
+  if (!Number.isSafeInteger(id) || id < 1 || typeof claveVerificada !== 'string' || !claveVerificada)
+    throw new Error('No se puede crear sesion sin un usuario valido.');
+  await asegurarTablaSesiones();
+  await pool.query('DELETE FROM evap_sesiones WHERE planta_id=$1 AND caduca<=NOW()', [PLANTA_ID]);
+  // Mantener la cota anterior de sesiones por planta (salvo concurrencia puntual).
+  await pool.query(`DELETE FROM evap_sesiones WHERE token_hash IN (
+    SELECT token_hash FROM evap_sesiones WHERE planta_id=$1
+    ORDER BY caduca DESC, token_hash OFFSET $2
+  )`, [PLANTA_ID, MAX_SESIONES_TEMPERATURAS - 1]);
   const token = crypto.randomBytes(32).toString('base64url');
-  sesionesEliminarTemperaturas.set(hashTokenTemperaturas(token), {
-    usuarioId: id, plantaId: PLANTA_ID, caduca: Date.now() + SESION_TEMPERATURAS_MS
-  });
+  const insertada = await pool.query(`
+    INSERT INTO evap_sesiones(token_hash, usuario_id, planta_id, huella_clave, caduca)
+    SELECT $1, id, $3, $4, NOW() + ($5::bigint * INTERVAL '1 millisecond')
+      FROM usuarios WHERE id=$2 AND password=$6
+  `, [hashTokenTemperaturas(token), id, PLANTA_ID, hashTokenTemperaturas(claveVerificada), SESION_TEMPERATURAS_MS, claveVerificada]);
+  if (insertada.rowCount !== 1) throw new Error('La cuenta cambio durante la autenticacion. Vuelve a ingresar.');
   return token;
 }
 // La cookie HTTP-only permite autenticación sin que Login.jsx tenga que copiar el token.
@@ -199,15 +245,15 @@ async function autorizarEliminarTemperaturas(req, res, next) {
       return res.status(403).json({ error: 'Origen no autorizado para eliminar temperaturas.' });
     }
     const clave = hashTokenTemperaturas(token);
-    const sesion = sesionesEliminarTemperaturas.get(clave);
+    const sesion = await obtenerSesionTemperaturas(clave);
     if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
-      sesionesEliminarTemperaturas.delete(clave);
+      await revocarSesionTemperaturas(clave);
       return res.status(401).json({ error: 'La sesión para eliminar registros venció. Inicia sesión nuevamente.' });
     }
     const result = await pool.query('SELECT id, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
     const usuario = result.rows[0];
     if (!usuario) {
-      sesionesEliminarTemperaturas.delete(clave);
+      await revocarSesionTemperaturas(clave);
       return res.status(401).json({ error: 'La cuenta ya no está disponible. Inicia sesión nuevamente.' });
     }
     if (!puedeEliminarTemperaturas(usuario)) {
@@ -255,9 +301,9 @@ async function autorizarEditarFotosInforme(req, res, next) {
       return res.status(401).json({ error: 'Tu sesión de edición de fotografías no está activa. Vuelve a iniciar sesión.' });
     }
     const hash = hashTokenTemperaturas(token);
-    const sesion = sesionesEliminarTemperaturas.get(hash);
+    const sesion = await obtenerSesionTemperaturas(hash);
     if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
-      sesionesEliminarTemperaturas.delete(hash);
+      await revocarSesionTemperaturas(hash);
       return res.status(401).json({ error: 'La sesión caducó. Vuelve a iniciar sesión en EVAP.' });
     }
     const result = await pool.query('SELECT id, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
@@ -353,6 +399,16 @@ const normalizarTempPulpaCaja = (valor, requerida = false) => {
     throw error;
   }
   return Number(texto);
+};
+// Peso opcional para conservar la compatibilidad con cajas y borradores anteriores.
+// 2000–5500 es un rango visual de referencia; no se rechazan enteros fuera de el.
+const normalizarPesoCaja = valor => {
+  if (valor == null || valor === '') return null;
+  if (!['string', 'number'].includes(typeof valor) || !/^\d+$/.test(String(valor)) ||
+      !Number.isSafeInteger(Number(valor)) || Number(valor) > 2147483647) {
+    throw Object.assign(new Error('Peso debe ser un número entero no negativo.'), { status: 400 });
+  }
+  return Number(valor);
 };
 const normalizarObservacionCaja = valor => {
   const texto = String(valor ?? '').replace(/\s+/g, ' ').trim();
@@ -773,6 +829,8 @@ pool.connect()
         );
       `);
       console.log('✅ Tabla de usuarios verificada/creada.');
+      await asegurarTablaSesiones();
+      console.log('[EVAP] Sesiones persistentes verificadas.');
       await client.query('ALTER TABLE defectos ADD COLUMN IF NOT EXISTS tipo VARCHAR(20);');
       await client.query('ALTER TABLE caja_defectos ADD COLUMN IF NOT EXISTS tipo VARCHAR(20);');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS parametros_snapshot JSONB;');
@@ -798,6 +856,7 @@ pool.connect()
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS observacion VARCHAR(60);');
       // Migración aditiva compatible con inspecciones existentes (valores previos NULL).
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS temperatura_pulpa NUMERIC(6,2);');
+      await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS peso INTEGER CHECK (peso >= 0);');
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS usuario_id INTEGER;');
       await client.query('ALTER TABLE cajas ADD COLUMN IF NOT EXISTS usuario_nombre VARCHAR(100);');
       await client.query(`UPDATE cajas c SET usuario_nombre=u.username FROM usuarios u
@@ -989,7 +1048,10 @@ app.get('/api/live', (req, res) => {
 // ==========================================
 app.post('/api/login', async (req, res) => {
   try {
-    const { username, password } = req.body || {};
+    res.set('Cache-Control', 'no-store');
+    const { username, password, usuarioIdEsperado, plantaIdEsperada } = req.body || {};
+    if (plantaIdEsperada != null && plantaIdEsperada !== PLANTA_ID)
+      return res.status(409).json({ success: false, message: 'La planta no coincide con tu sesion.' });
     if (typeof username !== 'string' || typeof password !== 'string' ||
         !username.trim() || !password.trim() || username.length > 100 || password.length > 256)
       return res.status(400).json({ success: false, message: 'Usuario y contrasena requeridos y validos' });
@@ -1008,13 +1070,18 @@ app.post('/api/login', async (req, res) => {
       registrarFalloLogin(identificador);
       return res.status(401).json({ success: false, message: 'Usuario o contraseña incorrectos' });
     }
+    if (usuarioIdEsperado != null && String(usuario.id) !== String(usuarioIdEsperado))
+      return res.status(403).json({ success: false, message: 'Ingresa con la misma cuenta para continuar.' });
     intentosLogin.delete(identificador);
+    let claveSesion = usuario.password;
     if (comprobacion.antigua) {
       const nuevaClave = await protegerClave(clave);
-      await pool.query('UPDATE usuarios SET password = $1 WHERE id = $2 AND password = $3', [nuevaClave, usuario.id, usuario.password]);
+      const migrada = await pool.query('UPDATE usuarios SET password = $1 WHERE id = $2 AND password = $3', [nuevaClave, usuario.id, usuario.password]);
+      if (migrada.rowCount !== 1) return res.status(401).json({ success: false, message: 'La cuenta cambio. Vuelve a ingresar.' });
+      claveSesion = nuevaClave;
     }
     const { id, username: usernameGuardado, role, permisos } = usuario;
-    const tokenTemperaturas = emitirTokenTemperaturas(id);
+    const tokenTemperaturas = await emitirTokenTemperaturas(id, claveSesion);
     enviarCookieTemperaturas(req, res, tokenTemperaturas);
     res.json({ success: true, user: {
       id, username: usernameGuardado, role, permisos,
@@ -1025,10 +1092,42 @@ app.post('/api/login', async (req, res) => {
     res.status(500).json({ success: false, message: 'Error interno del servidor en el login' });
   }
 });
+// Verificacion de sesion restaurada: identidad y permisos actuales de PostgreSQL.
+app.get('/api/sesion', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
+    if (!bearer) return res.status(401).json({ code: 'SESION_INVALIDA', error: 'Inicia sesion en EVAP.' });
+    const sesion = await obtenerSesionTemperaturas(hashTokenTemperaturas(bearer[1]));
+    if (!sesion || Date.now() >= sesion.caduca)
+      return res.status(401).json({ code: 'SESION_INVALIDA', error: 'La sesion ya no esta vigente.' });
+    const { rows } = await pool.query('SELECT id, username, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
+    if (!rows[0]) return res.status(401).json({ code: 'SESION_INVALIDA', error: 'La cuenta ya no esta disponible.' });
+    return res.json({ success: true, user: { ...rows[0], plantaId: PLANTA_ID, plantaNombre: PLANTA_NOMBRE }, caduca: sesion.caduca });
+  } catch (error) {
+    console.error('[EVAP] Error verificando sesion:', error);
+    return res.status(500).json({ error: 'No se pudo comprobar la sesion. Intenta nuevamente.' });
+  }
+});
+app.post('/api/sesion/cerrar', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
+    if (!bearer) return res.status(401).json({ error: 'Token de sesion no valido.' });
+    await revocarSesionTemperaturas(hashTokenTemperaturas(bearer[1]));
+    res.clearCookie(COOKIE_SESION_TEMPERATURAS, { path: '/api/digitacion/temperaturas', httpOnly: true, sameSite: 'lax' });
+    res.clearCookie(COOKIE_SESION_FOTOS, { path: '/api/procesos', httpOnly: true, sameSite: 'lax' });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[EVAP] Error cerrando sesion:', error);
+    return res.status(500).json({ error: 'No se pudo revocar la sesion.' });
+  }
+});
 // Reautorizar la eliminación sin cerrar la sesión de inspección ni modificar App.jsx.
 // Solo el usuario ya activo en la interfaz puede solicitar el token.
 app.post('/api/digitacion/temperaturas/sesion', async (req, res) => {
   try {
+    res.set('Cache-Control', 'no-store');
     const { username, password, usuarioId } = req.body || {};
     const idEsperado = Number(usuarioId);
     if (typeof username !== 'string' || !username.trim() || username.length > 100 ||
@@ -1062,12 +1161,15 @@ app.post('/api/digitacion/temperaturas/sesion', async (req, res) => {
       return res.status(403).json({ error: 'Tu usuario no tiene permiso para eliminar temperaturas.' });
     }
     intentosLogin.delete(claveIntento);
+    let claveSesion = usuario.password;
     if (verificacion.antigua) {
       const protegido = await protegerClave(password.trim());
-      await pool.query('UPDATE usuarios SET password=$1 WHERE id=$2 AND password=$3',
+      const migrada = await pool.query('UPDATE usuarios SET password=$1 WHERE id=$2 AND password=$3',
         [protegido, usuario.id, usuario.password]);
+      if (migrada.rowCount !== 1) return res.status(401).json({ error: 'La cuenta cambio. Vuelve a ingresar.' });
+      claveSesion = protegido;
     }
-    const tokenTemperaturas = emitirTokenTemperaturas(usuario.id);
+    const tokenTemperaturas = await emitirTokenTemperaturas(usuario.id, claveSesion);
     enviarCookieTemperaturas(req, res, tokenTemperaturas);
     return res.json({ success: true, tokenTemperaturas, plantaId: PLANTA_ID });
   } catch (error) {
@@ -1078,6 +1180,32 @@ app.post('/api/digitacion/temperaturas/sesion', async (req, res) => {
 // ==========================================
 // GESTIÓN DE USUARIOS
 // ==========================================
+// EVAP v72: proteger todas las rutas de gestion de usuarios.
+// Los roles y la vigencia se verifican en el servidor, no en el navegador.
+async function autorizarAdministracionUsuarios(req, res, next) {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/i.exec(String(req.get('authorization') || ''));
+    if (!bearer) {
+      return res.status(401).json({ error: 'Inicia sesion para gestionar usuarios.' });
+    }
+    const sesion = await obtenerSesionTemperaturas(hashTokenTemperaturas(bearer[1]));
+    if (!sesion || sesion.plantaId !== PLANTA_ID ||
+        !Number.isFinite(sesion.caduca) || Date.now() >= sesion.caduca) {
+      return res.status(401).json({ error: 'Tu sesion no esta vigente. Vuelve a iniciar sesion.' });
+    }
+    const { rows } = await pool.query('SELECT id, role FROM usuarios WHERE id=$1', [sesion.usuarioId]);
+    const usuario = rows[0];
+    if (!usuario) return res.status(401).json({ error: 'La cuenta ya no esta disponible.' });
+    if (usuario.role !== 'admin') {
+      return res.status(403).json({ error: 'Solo un administrador puede gestionar usuarios.' });
+    }
+  } catch (error) {
+    console.error('[EVAP] Error verificando administracion de usuarios:', error);
+    return res.status(500).json({ error: 'No se pudo verificar la sesion de administrador.' });
+  }
+  return next();
+}
 app.get('/api/usuarios', async (req, res) => {
   try {
     const result = await pool.query('SELECT id, username, role, permisos FROM usuarios ORDER BY id ASC;');
@@ -1130,8 +1258,16 @@ app.put('/api/usuarios/:id', async (req, res) => {
 app.delete('/api/usuarios/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const result = await pool.query('DELETE FROM usuarios WHERE id = $1', [id]);
-    if (result.rowCount === 0) return res.status(404).json({ message: 'No se encontró el usuario para eliminar' });
+    // La prohibicion de eliminar administradores debe cumplirse en PostgreSQL,
+    // incluso si el rol cambia mientras se procesa la solicitud.
+    const result = await pool.query("DELETE FROM usuarios WHERE id = $1 AND role <> 'admin'", [id]);
+    if (result.rowCount === 0) {
+      const objetivo = await pool.query('SELECT role FROM usuarios WHERE id=$1', [id]);
+      if (objetivo.rows[0]?.role === 'admin') {
+        return res.status(403).json({ message: 'No se puede eliminar una cuenta de administrador.' });
+      }
+      return res.status(404).json({ message: 'No se encontró el usuario para eliminar' });
+    }
     res.json({ success: true, message: 'Usuario eliminado exitosamente' });
   } catch (error) {
     console.error('Error al eliminar usuario:', error);
@@ -1674,7 +1810,7 @@ app.delete('/api/digitacion/temperaturas/hora', autorizarEliminarTemperaturas, a
 async function cargarCajasProcesoColaborativo(client, procesoId, cajaId = null) {
   const result = await client.query(`
     SELECT c.id as caja_id, c.num_caja as "numCaja", c.frutos_evaluados as frutos,
-           c.calibre, c.temperatura_pulpa as "tempPulpa", c.brix, c.color_embalaje as color, c.observacion, c.usuario_id as "usuarioId",
+           c.calibre, c.temperatura_pulpa as "tempPulpa", c.brix, c.peso, c.color_embalaje as color, c.observacion, c.usuario_id as "usuarioId",
            CASE WHEN u.username IS NOT NULL THEN u.username WHEN NULLIF(BTRIM(c.usuario_nombre),'') IS NOT NULL AND LOWER(BTRIM(c.usuario_nombre))<>'usuario' THEN c.usuario_nombre ELSE NULL END as usuario,
            d.nombre as defecto, cd.cantidad, COALESCE(cd.tipo, d.tipo) as tipo_defecto
     FROM cajas c
@@ -1689,7 +1825,7 @@ async function cargarCajasProcesoColaborativo(client, procesoId, cajaId = null) 
     if (!cajasMap[row.caja_id]) {
       cajasMap[row.caja_id] = {
         id: row.caja_id, numCaja: row.numCaja, frutos: row.frutos,
-        calibre: row.calibre || '', tempPulpa: row.tempPulpa, brix: row.brix, color: row.color, observacion: row.observacion || '',
+        calibre: row.calibre || '', tempPulpa: row.tempPulpa, brix: row.brix, peso: row.peso, color: row.color, observacion: row.observacion || '',
         usuarioId: row.usuarioId || null, usuario: row.usuario || 'Sin registro',
         defCalidad: {}, defCondicion: {}
       };
@@ -1775,9 +1911,9 @@ async function autorizarRetomarProceso(req, res, next) {
     const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
     if (!bearer) return res.status(401).json({ error: 'Vuelve a iniciar sesion para retomar procesos.' });
     const clave = hashTokenTemperaturas(bearer[1]);
-    const sesion = sesionesEliminarTemperaturas.get(clave);
+    const sesion = await obtenerSesionTemperaturas(clave);
     if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
-      sesionesEliminarTemperaturas.delete(clave);
+      await revocarSesionTemperaturas(clave);
       return res.status(401).json({ error: 'La sesion vencio. Vuelve a iniciar sesion en esta planta.' });
     }
     const { rows } = await pool.query('SELECT id, username, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
@@ -1874,9 +2010,9 @@ async function autorizarCrearProceso(req, res, next) {
     const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
     if (!bearer) return res.status(401).json({ error: 'Inicia sesión para crear o unirte a un proceso.' });
     const clave = hashTokenTemperaturas(bearer[1]);
-    const sesion = sesionesEliminarTemperaturas.get(clave);
+    const sesion = await obtenerSesionTemperaturas(clave);
     if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
-      sesionesEliminarTemperaturas.delete(clave);
+      await revocarSesionTemperaturas(clave);
       return res.status(401).json({ error: 'La sesión venció. Vuelve a ingresar en EVAP.' });
     }
     if (req.body?.plantaId !== sesion.plantaId) {
@@ -1885,7 +2021,7 @@ async function autorizarCrearProceso(req, res, next) {
     const { rows } = await pool.query('SELECT id, username, role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
     const usuario = rows[0];
     if (!usuario) {
-      sesionesEliminarTemperaturas.delete(clave);
+      await revocarSesionTemperaturas(clave);
       return res.status(401).json({ error: 'Tu cuenta ya no está disponible.' });
     }
     if (!puedeCrearProceso(usuario)) {
@@ -2105,12 +2241,13 @@ app.post('/api/procesos/colaborativo/caja', async (req, res) => {
     const numCajaAInsertar = numerosGuardados.length ? Math.max(...numerosGuardados) + 1 : 1;
     const observacion = normalizarObservacionCaja(caja.observacion);
     const tempPulpa = normalizarTempPulpaCaja(caja.tempPulpa, true);
+    const peso = normalizarPesoCaja(caja.peso);
     const usuarioCaja = await resolverUsuarioCaja(client, usuarioId, username);
     const cajaRes = await client.query(`
-      INSERT INTO cajas (proceso_id, num_caja, frutos_evaluados, calibre, temperatura_pulpa, brix, color_embalaje, observacion, usuario_id, usuario_nombre)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id
+      INSERT INTO cajas (proceso_id, num_caja, frutos_evaluados, calibre, temperatura_pulpa, brix, color_embalaje, observacion, usuario_id, usuario_nombre, peso)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id
     `, [id, numCajaAInsertar, caja.frutos === '' ? 0 : caja.frutos, caja.calibre || null, tempPulpa, caja.brix || null,
-      caja.color, observacion, usuarioCaja.usuarioId, usuarioCaja.usuario]);
+      caja.color, observacion, usuarioCaja.usuarioId, usuarioCaja.usuario, peso]);
     await guardarDefectosCaja(client, cajaRes.rows[0].id, caja);
     const guardadasActualizadasRes = await client.query('SELECT num_caja FROM cajas WHERE proceso_id = $1 ORDER BY num_caja', [id]);
     const guardadasActualizadas = guardadasActualizadasRes.rows.map(r => Number(r.num_caja));
@@ -2121,7 +2258,7 @@ app.post('/api/procesos/colaborativo/caja', async (req, res) => {
       liberarReservaCliente(idCliente);
       nextCajaVisual = reservarCajaCliente(id, idCliente, guardadasActualizadas) || nextCaja;
     }
-    res.json({ success: true, cajaGuardada: { ...caja, tempPulpa, observacion: observacion || '', id: cajaRes.rows[0].id,
+    res.json({ success: true, cajaGuardada: { ...caja, tempPulpa, peso, observacion: observacion || '', id: cajaRes.rows[0].id,
       numCaja: numCajaAInsertar, usuarioId: usuarioCaja.usuarioId, usuario: usuarioCaja.usuario }, nextCaja, nextCajaVisual });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -2138,9 +2275,9 @@ async function autorizarEditarCajaEnCurso(req, res, next) {
     const bearer = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(String(req.get('authorization') || ''));
     if (!bearer) return res.status(401).json({ error: 'Vuelve a iniciar sesion para editar cajas guardadas.' });
     const hash = hashTokenTemperaturas(bearer[1]);
-    const sesion = sesionesEliminarTemperaturas.get(hash);
+    const sesion = await obtenerSesionTemperaturas(hash);
     if (!sesion || sesion.plantaId !== PLANTA_ID || Date.now() >= sesion.caduca) {
-      sesionesEliminarTemperaturas.delete(hash);
+      await revocarSesionTemperaturas(hash);
       return res.status(401).json({ error: 'La sesion de edicion vencio. Vuelve a iniciar sesion en esta planta.' });
     }
     const { rows } = await pool.query('SELECT role, permisos FROM usuarios WHERE id=$1', [sesion.usuarioId]);
@@ -2154,11 +2291,11 @@ async function autorizarEditarCajaEnCurso(req, res, next) {
   }
 }
 const errorEdicionCaja = (mensaje, status = 400, code = 'CAJA_INVALIDA') => Object.assign(new Error(mensaje), { status, code });
-const CAMPOS_EDICION_CAJA = ['frutos', 'calibre', 'tempPulpa', 'brix', 'color', 'observacion'];
+const CAMPOS_EDICION_CAJA = ['frutos', 'calibre', 'tempPulpa', 'brix', 'color', 'observacion', 'peso'];
 const MAPAS_EDICION_CAJA = ['defCalidad', 'defCondicion'];
 function normalizarEdicionCaja(caja) {
   if (!caja || typeof caja !== 'object' || Array.isArray(caja) ||
-      [...CAMPOS_EDICION_CAJA, ...MAPAS_EDICION_CAJA].some(campo => !Object.prototype.hasOwnProperty.call(caja, campo))) {
+      [...CAMPOS_EDICION_CAJA, ...MAPAS_EDICION_CAJA].some(campo => campo !== 'peso' && !Object.prototype.hasOwnProperty.call(caja, campo))) {
     throw errorEdicionCaja('La edicion debe incluir todos los campos y ambas listas de defectos.');
   }
   const entero = (valor, nombre) => {
@@ -2176,6 +2313,7 @@ function normalizarEdicionCaja(caja) {
   return {
     frutos: entero(caja.frutos, 'Muestra'), calibre: String(caja.calibre ?? '').trim() || null,
     tempPulpa: normalizarTempPulpaCaja(caja.tempPulpa), brix: textoBrix === '' ? null : Number(textoBrix),
+    peso: normalizarPesoCaja(caja.peso),
     color: String(caja.color ?? '').trim() || null, observacion: normalizarObservacionCaja(caja.observacion),
     defCalidad: defectos(caja.defCalidad), defCondicion: defectos(caja.defCondicion)
   };
@@ -2254,7 +2392,7 @@ app.patch('/api/procesos/colaborativo/caja/:id', autorizarEditarCajaEnCurso, asy
     const actual = normalizarEdicionCaja(guardada);
     const resultado = combinarEdicionCaja(actual, original, editada);
     const columnas = { frutos: 'frutos_evaluados', calibre: 'calibre', tempPulpa: 'temperatura_pulpa',
-      brix: 'brix', color: 'color_embalaje', observacion: 'observacion' };
+      brix: 'brix', color: 'color_embalaje', observacion: 'observacion', peso: 'peso' };
     const modificados = CAMPOS_EDICION_CAJA.filter(campo => actual[campo] !== resultado[campo]);
     if (modificados.length) {
       const asignaciones = modificados.map((campo, i) => `${columnas[campo]}=$${i + 1}`);
@@ -2438,10 +2576,10 @@ app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
       const tempPulpa = normalizarTempPulpaCaja(caja.tempPulpa, true);
       const cajaRes = await client.query(`
         INSERT INTO cajas (proceso_id, num_caja, frutos_evaluados, calibre, temperatura_pulpa, brix,
-          color_embalaje, observacion, usuario_id, usuario_nombre)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id
+          color_embalaje, observacion, usuario_id, usuario_nombre, peso)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id
       `, [procesoId, caja.numCaja || 1, frutosVal, calibreVal, tempPulpa, brixVal, caja.color,
-        normalizarObservacionCaja(caja.observacion), usuarioId, username]);
+        normalizarObservacionCaja(caja.observacion), usuarioId, username, normalizarPesoCaja(caja.peso)]);
       await guardarDefectosCaja(client, cajaRes.rows[0].id, caja);
     }
     await reasociarTemperaturasPorProceso(client, procesoId);
@@ -2475,7 +2613,7 @@ app.get('/api/inspecciones', async (req, res) => {
     const procIds = procesos.map(p => p.id);
     const cajasRes = await pool.query(`
       SELECT c.id as caja_id, c.proceso_id, c.num_caja as "numCaja",
-        c.frutos_evaluados as frutos, c.calibre, c.temperatura_pulpa as "tempPulpa", c.brix,
+        c.frutos_evaluados as frutos, c.calibre, c.temperatura_pulpa as "tempPulpa", c.brix, c.peso,
         c.color_embalaje as color, c.observacion, c.usuario_id as "usuarioId",
         CASE WHEN u.username IS NOT NULL THEN u.username WHEN NULLIF(BTRIM(c.usuario_nombre),'') IS NOT NULL
           AND LOWER(BTRIM(c.usuario_nombre))<>'usuario' THEN c.usuario_nombre ELSE NULL END as usuario,
@@ -2496,7 +2634,7 @@ app.get('/api/inspecciones', async (req, res) => {
       if (!cajasMap[row.caja_id]) {
         cajasMap[row.caja_id] = {
           proceso_id: row.proceso_id, numCaja: row.numCaja, frutos: row.frutos,
-          calibre: row.calibre || '', tempPulpa: row.tempPulpa, brix: row.brix, color: row.color,
+          calibre: row.calibre || '', tempPulpa: row.tempPulpa, brix: row.brix, peso: row.peso, color: row.color,
           observacion: row.observacion || '', usuarioId: row.usuarioId || null,
           usuario: row.usuario || 'Sin registro', defCalidad: {}, defCondicion: {}
         };
@@ -2572,17 +2710,22 @@ app.put('/api/inspecciones/:id', async (req, res) => {
       `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
         estado || 'Aprobado', procesoId, fecha || null, categoriaEnviada]);
     }
+    if (!Array.isArray(cajas)) throw Object.assign(new Error('Lista de cajas no válida.'), { status: 400 });
+    if (cajas.some(caja => !Object.prototype.hasOwnProperty.call(caja || {}, 'peso'))) {
+      const pesosExistentes = await client.query('SELECT 1 FROM cajas WHERE proceso_id=$1 AND peso IS NOT NULL LIMIT 1', [procesoId]);
+      if (pesosExistentes.rows.length) throw Object.assign(new Error('Actualiza EVAP antes de editar este proceso para conservar los pesos registrados.'), { status: 409 });
+    }
     await client.query('DELETE FROM caja_defectos WHERE caja_id IN (SELECT id FROM cajas WHERE proceso_id = $1)', [procesoId]);
     await client.query('DELETE FROM cajas WHERE proceso_id = $1', [procesoId]);
     for (const caja of cajas) {
       const usuarioCaja = await resolverUsuarioCaja(client, caja.usuarioId, caja.usuario || caja.username);
       const cajaRes = await client.query(`
         INSERT INTO cajas (proceso_id, num_caja, frutos_evaluados, calibre,
-          temperatura_pulpa, brix, color_embalaje, observacion, usuario_id, usuario_nombre)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id
+          temperatura_pulpa, brix, color_embalaje, observacion, usuario_id, usuario_nombre, peso)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id
       `, [procesoId, caja.numCaja || 1, caja.frutos === '' ? 0 : caja.frutos,
         caja.calibre === '' ? null : caja.calibre, normalizarTempPulpaCaja(caja.tempPulpa), caja.brix === '' ? null : caja.brix,
-        caja.color, normalizarObservacionCaja(caja.observacion), usuarioCaja.usuarioId, usuarioCaja.usuario]);
+        caja.color, normalizarObservacionCaja(caja.observacion), usuarioCaja.usuarioId, usuarioCaja.usuario, normalizarPesoCaja(caja.peso)]);
       await guardarDefectosCaja(client, cajaRes.rows[0].id, caja);
     }
     await reasociarTemperaturasPorProceso(client, Number(procesoId));

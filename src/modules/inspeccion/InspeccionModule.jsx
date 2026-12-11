@@ -1,4 +1,4 @@
-// EVAP v70 - Horarios servidor y Chile 24 h; conserva edicion completa v69.
+// EVAP v73 - Peso entero por caja y distribucion compacta; conserva sesiones v71 y horarios v70.
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Check, AlertTriangle, Menu, Users, LogOut,
@@ -25,6 +25,17 @@ const leerTempPulpa = valor => {
   const numero = Number(texto);
   return Number.isFinite(numero) ? numero : null;
 };
+// Peso entero por caja. El rango es una advertencia, no una restriccion de guardado.
+const pesoEnteroValido = valor => valor == null || valor === '' ||
+  (/^\d+$/.test(String(valor)) && Number(valor) <= 2147483647);
+const pesoFueraRango = valor => valor != null && valor !== '' &&
+  (Number(valor) < 2000 || Number(valor) > 5500);
+const clasePeso = valor => pesoFueraRango(valor)
+  ? 'bg-[#fef3c7] border-[#facc15] text-[#854d0e]'
+  : 'bg-white border-[#e2e8f0] text-[#0f172a]';
+const tituloPeso = valor => pesoFueraRango(valor)
+  ? 'Peso fuera del rango recomendado (2000–5500). Se permite guardar.'
+  : 'Peso entero. Rango recomendado: 2000–5500.';
 const crearMapaDefectos = nombres => Object.fromEntries(nombres.map(nombre => [nombre, 0]));
 const sincronizarMapa = (actual, nombres) => Object.fromEntries(nombres.map(nombre => [nombre, actual?.[nombre] ?? 0]));
 const sumarDefectos = (mapa, nombres) => nombres.reduce((total, nombre) => total + (parseInt(mapa?.[nombre]) || 0), 0);
@@ -177,8 +188,8 @@ export default function InspeccionModule({
   // En colaborativo el número visible viene reservado por el servidor para este inspector.
   const numCajaInicial = isColaborativo ? (nextCajaColaborativa || 1) : (draftInit?.cajaActual?.numCaja || 1);
   const [cajaActual, setCajaActual] = useState(() => {
-    const base = draftInit?.cajaActual || { frutos: '100', calibre: '', tempPulpa: '', brix: '', color: '', observacion: '', defCalidad: {}, defCondicion: {} };
-    return { ...base, tempPulpa: base.tempPulpa ?? '', observacion: base.observacion || '', numCaja: numCajaInicial };
+    const base = draftInit?.cajaActual || { frutos: '100', calibre: '', tempPulpa: '', brix: '', peso: '', color: '', observacion: '', defCalidad: {}, defCondicion: {} };
+    return { ...base, tempPulpa: base.tempPulpa ?? '', peso: base.peso ?? '', observacion: base.observacion || '', numCaja: numCajaInicial };
   });
   const [horaInicio, setHoraInicio] = useState(isColaborativo ? (horaInicioAsignada || null) : (draftInit?.horaInicio || horaInicioAsignada || null));
   const [tabDefectos, setTabDefectos] = useState('calidad');
@@ -229,6 +240,7 @@ export default function InspeccionModule({
     calibre: '',
     tempPulpa: '',
     brix: '',
+    peso: '',
     color: '',
     observacion: '',
     defCalidad: crearMapaDefectos(nombresCalidad),
@@ -238,9 +250,9 @@ export default function InspeccionModule({
   const [cajaIndexEdicion, setCajaIndexEdicion] = useState(null);
   const [tabDefectosEdicion, setTabDefectosEdicion] = useState('calidad');
   const hideSpinners = "[appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none";
-  const headerCompleto = cajaActual.frutos !== '' && cajaActual.calibre !== '' && leerTempPulpa(cajaActual.tempPulpa) !== null && cajaActual.color !== '' && cajaActual.brix !== '';
+  const headerCompleto = cajaActual.frutos !== '' && cajaActual.calibre !== '' && leerTempPulpa(cajaActual.tempPulpa) !== null && cajaActual.color !== '' && cajaActual.brix !== '' && pesoEnteroValido(cajaActual.peso);
   const tieneDefectosCajaActual = [...Object.values(cajaActual.defCalidad || {}), ...Object.values(cajaActual.defCondicion || {})].some(v => (parseInt(v, 10) || 0) > 0);
-  const cajaActualTieneDatos = cajaActual.frutos !== '100' || cajaActual.calibre !== '' || String(cajaActual.tempPulpa ?? '') !== '' || cajaActual.brix !== '' || cajaActual.color !== '' || String(cajaActual.observacion || '').trim() !== '' || tieneDefectosCajaActual;
+  const cajaActualTieneDatos = cajaActual.frutos !== '100' || cajaActual.calibre !== '' || String(cajaActual.tempPulpa ?? '') !== '' || cajaActual.brix !== '' || String(cajaActual.peso ?? '') !== '' || cajaActual.color !== '' || String(cajaActual.observacion || '').trim() !== '' || tieneDefectosCajaActual;
   const requiereRevisionCondicion = cajaActualTieneDatos && !haVistoCondicion;
   const obtenerSiguienteCajaServidor = async (preferredCaja = null) => {
     if (!isColaborativo || !procesoIdBD) return null;
@@ -552,6 +564,14 @@ export default function InspeccionModule({
     if (esEdicion) setCajaEnEdicion(prev => ({ ...prev, tempPulpa: valor }));
     else setCajaActual(prev => ({ ...prev, tempPulpa: valor }));
   };
+  const manejarCambioPeso = (e, esEdicion = false) => {
+    const valor = e.target.value;
+    // Rechazar decimales, signos y letras, sin redondear ni concatenar digitos.
+    if (!pesoEnteroValido(valor)) return;
+    if (!esEdicion) registrarInicioProceso();
+    if (esEdicion) setCajaEnEdicion(prev => ({ ...prev, peso: valor }));
+    else setCajaActual(prev => ({ ...prev, peso: valor }));
+  };
   // 🔥 NUEVA LÓGICA DE GUARDADO EN TIEMPO REAL CAJA POR CAJA
   const guardarCaja = async () => {
     if (procesoCerradoRemotamente || anulandoCaja || cancelandoProceso || guardandoCaja || operacionCajasRef.current || cajaEnEdicion) return;
@@ -616,7 +636,7 @@ export default function InspeccionModule({
   const handleEdicionDefecto = (tipoDef, def, valor) => { const val = valor === '' ? '' : Math.max(0, parseInt(valor) || 0); setCajaEnEdicion(prev => ({ ...prev, [tipoDef]: { ...prev[tipoDef], [def]: val } })); };
   const datosEdicionCaja = caja => ({
     frutos: caja.frutos ?? '', calibre: caja.calibre ?? '', tempPulpa: caja.tempPulpa ?? null,
-    brix: caja.brix ?? '', color: caja.color ?? '', observacion: caja.observacion ?? '',
+    brix: caja.brix ?? '', peso: caja.peso ?? '', color: caja.color ?? '', observacion: caja.observacion ?? '',
     defCalidad: caja.defCalidad || {}, defCondicion: caja.defCondicion || {}
   });
   const actualizarCajaConfirmada = (id, caja) => {
@@ -628,6 +648,7 @@ export default function InspeccionModule({
   const guardarCambiosCajaEditada = async () => {
     const original = cajaOriginalEdicionRef.current;
     if (!cajaEnEdicion || !original || operacionCajasRef.current || procesoCerradoRemotamente) return;
+    if (!pesoEnteroValido(cajaEnEdicion.peso)) return alert('Peso debe ser un número entero no negativo.');
     const valorEdicion = cajaEnEdicion.tempPulpa;
     const tempPulpaEdicion = leerTempPulpa(valorEdicion);
     if (valorEdicion != null && String(valorEdicion).trim() !== '' && tempPulpaEdicion === null) {
@@ -644,7 +665,7 @@ export default function InspeccionModule({
       if (!procesoIdBD || !cajaActualizada.id) return alert('No se pudo identificar la caja guardada. Vuelve a abrir el proceso.');
       const plantaId = usuarioActual?.plantaId;
       const token = usuarioActual?.tokenTemperaturas;
-      if (!['MAQ', 'ROS'].includes(plantaId) || !token) return alert('Vuelve a iniciar sesión para habilitar la edición de cajas guardadas.');
+      if (!['MAQ', 'ROS'].includes(plantaId) || !token) return onRenovarSesion();
       iniciarOperacionCajas(); setGuardandoEdicionCaja(true);
       try {
         const res = await fetch(`${API_URL}/api/procesos/colaborativo/caja/${cajaActualizada.id}`, {
@@ -652,6 +673,7 @@ export default function InspeccionModule({
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ plantaId, procesoId: procesoIdBD, original: datosEdicionCaja(original), caja: datosEdicionCaja(cajaActualizada) })
         });
+        if (res.status === 401) return onRenovarSesion();
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.success !== true || data.plantaId !== plantaId || Number(data.procesoId) !== Number(procesoIdBD) || Number(data.cajaGuardada?.id) !== Number(cajaActualizada.id)) {
           return alert(data.error || 'No se confirmó el guardado completo. Verifica que el backend este actualizado a v69.');
@@ -1004,6 +1026,17 @@ export default function InspeccionModule({
         /* Hover en fila de defecto */
         .defect-row { transition: background-color 0.15s ease, transform 0.15s ease; border-radius: 0.5rem; padding: 0.35rem 0.5rem; }
         .defect-row:hover { background-color: #f8fafc; }
+        /* Seis campos en una fila cuando la tarjeta tiene espacio real. */
+        .evap-campos-caja { grid-template-columns: minmax(0, 1fr); }
+        @container (min-width: 430px) {
+          .evap-campos-caja { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        @container (min-width: 650px) {
+          .evap-campos-caja { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        }
+        @container (min-width: 1060px) {
+          .evap-campos-caja { grid-template-columns: minmax(0,1.1fr) minmax(0,1fr) minmax(0,1.3fr) minmax(0,.8fr) minmax(0,1.1fr) minmax(0,.8fr); }
+        }
         /* Pestañas activas con línea indicadora */
         .tab-indicator { position: relative; font-weight: 700; color: #ea580c; padding-bottom: 0.35rem; }
         .tab-indicator::after {
@@ -1236,57 +1269,67 @@ export default function InspeccionModule({
               <span className="bg-[#ecfdf5] text-[#059669] px-2 py-1 md:px-3 rounded-lg border border-[#a7f3d0]">Exp: {rend.exp}%</span>
             </div>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3 md:gap-4">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[#475569]">Muestra (frutos):</span>
+          <div style={{ containerType: 'inline-size' }}>
+          <div className="evap-campos-caja grid gap-x-3 gap-y-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">Muestra (frutos):</span>
               <input
                 type="number" inputMode="numeric" onWheel={(e) => e.target.blur()} value={cajaActual.frutos}
                 onChange={(e) => { registrarInicioProceso(); setCajaActual({ ...cajaActual, frutos: e.target.value }); }}
-                className={`w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all ${hideSpinners}`}
+                className={`flex-1 min-w-0 max-w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all ${hideSpinners}`}
               />
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[#475569]">Calibre:</span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">Calibre:</span>
               <select
                 value={cajaActual.calibre}
                 onChange={(e) => { registrarInicioProceso(); setCajaActual({ ...cajaActual, calibre: e.target.value }); }}
-                className="w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all"
+                className="flex-1 min-w-0 max-w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all"
               >
                 <option value="">Seleccionar</option>
                 <option value="L">L</option><option value="XL">XL</option><option value="J">J</option>
                 <option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option>
               </select>
             </div>
-            <div className="flex items-center justify-between">
-              <label htmlFor="temp-pulpa-caja" className="text-[13px] font-medium text-[#475569]">Temp pulpa:</label>
-              <div className="relative">
-                <input id="temp-pulpa-caja" type="text" inputMode="decimal" maxLength={8}
-                  placeholder="0,0" value={cajaActual.tempPulpa ?? ''}
-                  onChange={(e) => manejarCambioTempPulpa(e)}
-                  aria-label="Temperatura de pulpa en grados Celsius por caja"
-                  className="w-28 h-9 rounded-lg border border-[#e2e8f0] bg-white px-2 pr-8 text-center text-sm font-semibold text-[#0f172a] outline-none transition-all focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5]"
-                />
-                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-400 pointer-events-none">°C</span>
-              </div>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[#475569]">Color embalaje:</span>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">Color embalaje:</span>
               <select
                 value={cajaActual.color}
                 onChange={(e) => { registrarInicioProceso(); setCajaActual({ ...cajaActual, color: e.target.value }); }}
-                className="w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all"
+                className="flex-1 min-w-0 max-w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all"
               >
                 <option value="">Seleccionar</option>
                 <option value="Light">Light</option><option value="Dark">Dark</option>
               </select>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-[#475569]">° Brix:</span>
-              <input
-                type="text" inputMode="decimal" value={cajaActual.brix} onChange={(e) => manejarCambioBrix(e, false)}
-                className={`w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all`}
+            <div className="flex items-center gap-2 min-w-0">
+              <label htmlFor="peso-caja" className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">Peso:</label>
+              <input id="peso-caja" type="text" inputMode="numeric" pattern="[0-9]*" maxLength={10}
+                value={cajaActual.peso ?? ''} onChange={manejarCambioPeso}
+                title={tituloPeso(cajaActual.peso)} aria-label={tituloPeso(cajaActual.peso)}
+                className={`flex-1 min-w-0 max-w-28 h-9 text-center font-semibold text-sm border rounded-lg outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all ${clasePeso(cajaActual.peso)}`}
               />
             </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <label htmlFor="temp-pulpa-caja" className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">Temp pulpa:</label>
+              <div className="relative flex-1 min-w-0 max-w-28">
+                <input id="temp-pulpa-caja" type="text" inputMode="decimal" maxLength={8}
+                  placeholder="0,0" value={cajaActual.tempPulpa ?? ''}
+                  onChange={(e) => manejarCambioTempPulpa(e)}
+                  aria-label="Temperatura de pulpa en grados Celsius por caja"
+                  className="w-full h-9 rounded-lg border border-[#e2e8f0] bg-white px-2 pr-8 text-center text-sm font-semibold text-[#0f172a] outline-none transition-all focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5]"
+                />
+                <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-400 pointer-events-none">°C</span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-[#475569]">° Brix:</span>
+              <input
+                type="text" inputMode="decimal" value={cajaActual.brix} onChange={(e) => manejarCambioBrix(e, false)}
+                className={`flex-1 min-w-0 max-w-28 text-center font-semibold text-sm bg-white border border-[#e2e8f0] rounded-lg h-9 outline-none focus:border-[#ea580c] focus:ring-2 focus:ring-[#ffedd5] transition-all`}
+              />
+            </div>
+          </div>
           </div>
         </div>
         {/* 3. TARJETA: DEFECTOS */}
@@ -1407,21 +1450,28 @@ export default function InspeccionModule({
               <h3 className="font-black text-[#0f172a] text-base md:text-xl tracking-tight">Corrigiendo Caja {cajaEnEdicion.numCaja || Number(cajaIndexEdicion) + 1}</h3>
               <button onClick={cerrarModalEdicionCaja} disabled={guardandoEdicionCaja} className="p-1.5 rounded-lg bg-[#f1f5f9] hover:bg-[#e2e8f0] text-[#64748b] hover:text-[#0f172a] transition-colors"><X className="w-5 h-5" /></button>
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4 p-4 border-b border-[#f1f5f9]">
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-4 p-4 border-b border-[#f1f5f9]">
               <div><label className="text-xs font-semibold text-[#475569] block mb-1">Muestra (frutos)</label><input disabled={guardandoEdicionCaja} type="number" value={cajaEnEdicion.frutos ?? ''} onChange={(e) => handleEdicionCampo('frutos', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
               <div>
                 <label className="text-xs font-semibold text-[#475569] block mb-1">Calibre</label>
                 <select disabled={guardandoEdicionCaja} value={cajaEnEdicion.calibre ?? ''} onChange={(e) => handleEdicionCampo('calibre', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="L">L</option><option value="XL">XL</option><option value="J">J</option><option value="2J">2J</option><option value="3J">3J</option><option value="4J">4J</option><option value="5J">5J</option></select>
               </div>
               <div>
+                <label className="text-xs font-semibold text-[#475569] block mb-1">Color</label>
+                <select disabled={guardandoEdicionCaja} value={cajaEnEdicion.color ?? ''} onChange={(e) => handleEdicionCampo('color', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select>
+              </div>
+              <div>
+                <label htmlFor="peso-caja-edicion" className="text-xs font-semibold text-[#475569] block mb-1">Peso</label>
+                <input id="peso-caja-edicion" disabled={guardandoEdicionCaja} type="text" inputMode="numeric" pattern="[0-9]*" maxLength={10}
+                  value={cajaEnEdicion.peso ?? ''} onChange={(e) => manejarCambioPeso(e, true)}
+                  title={tituloPeso(cajaEnEdicion.peso)} aria-label={tituloPeso(cajaEnEdicion.peso)}
+                  className={`w-full h-9 text-center font-semibold text-sm border rounded-lg outline-none focus:border-[#ea580c] transition-colors ${clasePeso(cajaEnEdicion.peso)}`} />
+              </div>
+              <div>
                 <label className="text-xs font-semibold text-[#475569] block mb-1">Temp pulpa (°C)</label>
                 <input disabled={guardandoEdicionCaja} type="text" inputMode="decimal" maxLength={8} placeholder="Ej. 2,5"
                   value={cajaEnEdicion.tempPulpa ?? ''} onChange={(e) => manejarCambioTempPulpa(e, true)}
                   className="w-full h-9 rounded-lg border border-[#cbd5e1] bg-white px-2 text-center text-sm font-semibold outline-none focus:border-[#ea580c]" />
-              </div>
-              <div>
-                <label className="text-xs font-semibold text-[#475569] block mb-1">Color</label>
-                <select disabled={guardandoEdicionCaja} value={cajaEnEdicion.color ?? ''} onChange={(e) => handleEdicionCampo('color', e.target.value)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors"><option value="">Seleccionar</option><option value="Light">Light</option><option value="Dark">Dark</option></select>
               </div>
               <div><label className="text-xs font-semibold text-[#475569] block mb-1">° Brix</label><input disabled={guardandoEdicionCaja} type="text" inputMode="decimal" value={cajaEnEdicion.brix ?? ''} onChange={(e) => manejarCambioBrix(e, true)} className="w-full h-9 text-center font-semibold text-sm bg-white border border-[#cbd5e1] rounded-lg outline-none focus:border-[#ea580c] transition-colors" /></div>
             </div>
