@@ -32,11 +32,95 @@ const tienePermiso=(usuario,llave)=>{
   return PERMISOS_POR_ROL[usuario.role]?.[llave]===true;
 };
 const nombreRol=role=>role==='admin'?'Administrador':role==='qc_avanzado'?'Control Calidad (QC) avanzado':role==='qc'?'Control Calidad (QC)':'Gerencia';
-export default function App() {
-  const [user, setUser] = useState(() => {
-    const savedUser = localStorage.getItem('qc_user_session');
-    return savedUser ? JSON.parse(savedUser) : null;
+const NOMBRES_PLANTA = new Map([
+  ['MAQ', 'Maquehua'],
+  ['ROS', 'Rosario']
+]);
+
+const PLANTA_POR_HOST = new Map([
+  ['evap.maq.goldanda.cl', 'MAQ'],
+  ['192.168.0.10', 'MAQ'],
+  ['evap.ros.goldanda.cl', 'ROS'],
+  ['192.168.10.10', 'ROS']
+]);
+
+const normalizarPlanta = id => String(id ?? '').trim().toUpperCase();
+
+function leerSesionGuardada() {
+  try {
+    const sesion = JSON.parse(localStorage.getItem('qc_user_session'));
+    return sesion?.id == null ? null : sesion;
+  } catch {
+    return null;
+  }
+}
+
+async function validarPlantaSesion(sesion, signal) {
+  const plantaGuardada = normalizarPlanta(sesion.plantaId ?? sesion.planta_id);
+  if (!NOMBRES_PLANTA.has(plantaGuardada)) {
+    throw new Error('La sesión guardada no identifica la planta. Vuelve a iniciar sesión.');
+  }
+
+  const respuesta = await fetch(`${API_URL}/api/planta`, {
+    cache: 'no-store',
+    redirect: 'error',
+    signal
   });
+  if (!respuesta.ok) {
+    throw new Error(`No se pudo confirmar la planta (HTTP ${respuesta.status}).`);
+  }
+  const datos = await respuesta.json().catch(() => null);
+  const plantaApi = normalizarPlanta(datos?.plantaId);
+  if (!NOMBRES_PLANTA.has(plantaApi)) {
+    throw new Error('La API no informó una planta válida.');
+  }
+
+  const host = window.location.hostname.toLowerCase().replace(/\.$/, '');
+  const plantaEsperada = PLANTA_POR_HOST.get(host);
+  if (plantaEsperada && plantaEsperada !== plantaApi) {
+    throw new Error(`Esta dirección corresponde a ${NOMBRES_PLANTA.get(plantaEsperada)}, pero la API informó ${NOMBRES_PLANTA.get(plantaApi)}.`);
+  }
+  if (plantaGuardada !== plantaApi) {
+    throw new Error(`La sesión guardada es de ${NOMBRES_PLANTA.get(plantaGuardada)} y la API informó ${NOMBRES_PLANTA.get(plantaApi)}. Vuelve a iniciar sesión.`);
+  }
+  return { ...sesion, plantaId: plantaApi, plantaNombre: NOMBRES_PLANTA.get(plantaApi) };
+}
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [sesionGuardada, setSesionGuardada] = useState(leerSesionGuardada);
+  const [errorValidacionPlanta, setErrorValidacionPlanta] = useState('');
+  const [intentoValidacionPlanta, setIntentoValidacionPlanta] = useState(0);
+
+  useEffect(() => {
+    if (!sesionGuardada) return;
+
+    const controlador = new AbortController();
+    const tiempoMaximo = window.setTimeout(() => controlador.abort(), 10000);
+    let activa = true;
+    validarPlantaSesion(sesionGuardada, controlador.signal)
+      .then(sesionValidada => {
+        if (!activa) return;
+        setUser(sesionValidada);
+        setSesionGuardada(null);
+      })
+      .catch(error => {
+        if (!activa) return;
+        const mensaje = controlador.signal.aborted
+          ? 'La verificación de planta tardó demasiado. Intenta nuevamente.'
+          : error instanceof TypeError
+            ? 'No se pudo consultar la planta. Comprueba tu conexión e intenta nuevamente.'
+            : error.message;
+        setErrorValidacionPlanta(mensaje);
+      })
+      .finally(() => window.clearTimeout(tiempoMaximo));
+
+    return () => {
+      activa = false;
+      window.clearTimeout(tiempoMaximo);
+      controlador.abort();
+    };
+  }, [sesionGuardada, intentoValidacionPlanta]);
   const puedeCrearProceso=tienePermiso(user,'crear_proceso');
   const puedeEditarInformes=tienePermiso(user,'editar_informes');
   const puedeVerDashboard=tienePermiso(user,'ver_dashboard');
@@ -243,6 +327,41 @@ export default function App() {
       </div>
     </div>
   ) : null;
+  if (sesionGuardada) {
+    const reintentarValidacionPlanta = () => {
+      setErrorValidacionPlanta('');
+      setIntentoValidacionPlanta(intento => intento + 1);
+    };
+    const volverAlLogin = () => {
+      localStorage.removeItem('qc_user_session');
+      setSesionGuardada(null);
+      setCurrentView('home');
+      setDatosProcesoActivo(null);
+    };
+
+    return (
+      <main className="min-h-screen grid place-items-center bg-slate-50 p-4">
+        <section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <h1 className="text-lg font-bold text-slate-900">Verificación de planta</h1>
+          {errorValidacionPlanta ? (
+            <>
+              <p role="alert" className="mt-2 text-sm text-slate-700">{errorValidacionPlanta}</p>
+              <div className="mt-5 flex flex-wrap gap-2">
+                <button type="button" onClick={reintentarValidacionPlanta} className="rounded-lg bg-[#E96008] px-4 py-2 text-sm font-semibold text-white">
+                  Reintentar
+                </button>
+                <button type="button" onClick={volverAlLogin} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-700">
+                  Volver al inicio de sesión
+                </button>
+              </div>
+            </>
+          ) : (
+            <p role="status" className="mt-2 text-sm text-slate-700">Confirmando la planta de tu sesión...</p>
+          )}
+        </section>
+      </main>
+    );
+  }
   if (!user) {
     return <Login onLogin={handleLogin} />;
   }

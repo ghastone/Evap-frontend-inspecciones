@@ -802,6 +802,7 @@ pool.connect()
           console.warn('No hay usuarios en esta planta. Define EVAP_ADMIN_INICIAL_PASSWORD en el .env (8 a 128 caracteres) para crear el primer admin.');
         }
       }
+      // Las horas de inspección se guardan como UTC en columnas TIMESTAMP sin zona.
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS hora_inicio TIMESTAMP;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS hora_fin TIMESTAMP;');
       await client.query('ALTER TABLE procesos ADD COLUMN IF NOT EXISTS fecha DATE;');
@@ -1682,7 +1683,7 @@ app.get('/api/procesos/colaborativo/activos', async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado, p.categoria,
-             p.hora_inicio as "horaInicio", e.nombre as exportadora,
+             p.hora_inicio AT TIME ZONE 'UTC' as "horaInicio", e.nombre as exportadora,
              h.csg, h.productor, h.nombre_huerto as huerto, v.nombre as variedad,
              COUNT(c.id)::int as "cajasGuardadas"
       FROM procesos p
@@ -1708,7 +1709,7 @@ app.get('/api/procesos/colaborativo/activo-detalle', async (req, res) => {
   try {
     const result = await client.query(`
       SELECT p.id, p.num_proceso as "numProceso", p.fecha, p.estado, p.categoria,
-             p.hora_inicio as "horaInicio", p.parametros_snapshot as "parametrosSnapshot",
+             p.hora_inicio AT TIME ZONE 'UTC' as "horaInicio", p.parametros_snapshot as "parametrosSnapshot",
              e.nombre as exportadora, h.csg, h.productor, h.nombre_huerto as huerto, v.nombre as variedad
       FROM procesos p
       JOIN exportadoras e ON p.exportadora_id = e.id
@@ -1807,7 +1808,7 @@ app.post('/api/procesos/:id/retomar', autorizarRetomarProceso, async (req, res) 
     const horaReapertura = new Date().toISOString();
     const { rows } = await client.query(`
       SELECT p.id, p.num_proceso AS "numProceso", p.fecha, p.estado, p.categoria,
-             p.hora_inicio AS "horaInicio", p.hora_fin > $2::timestamp AS "cierreFuturo",
+             p.hora_fin > $2::timestamp AS "cierreFuturo",
              p.hora_inicio > $2::timestamp AS "inicioFuturo",
              e.nombre AS exportadora, h.csg, h.productor, h.nombre_huerto AS huerto, v.nombre AS variedad
       FROM procesos p JOIN exportadoras e ON p.exportadora_id=e.id
@@ -1822,7 +1823,8 @@ app.post('/api/procesos/:id/retomar', autorizarRetomarProceso, async (req, res) 
     await client.query(`INSERT INTO proceso_reanudaciones (proceso_id, estado_anterior, cerrado_en, reanudado_en, usuario_id)
       SELECT id, estado, hora_fin, $2::timestamp, $3 FROM procesos WHERE id=$1`, [id, horaReapertura, req.usuarioRetomarProceso.id]);
     const actualizado = await client.query(`UPDATE procesos SET estado='En curso', hora_fin=NULL,
-      hora_inicio=COALESCE(hora_inicio, $2::timestamp) WHERE id=$1 RETURNING hora_inicio AS "horaInicio"`, [id, horaReapertura]);
+      hora_inicio=COALESCE(hora_inicio, $2::timestamp) WHERE id=$1
+      RETURNING hora_inicio AT TIME ZONE 'UTC' AS "horaInicio"`, [id, horaReapertura]);
     const cajasPrevias = await cargarCajasProcesoColaborativo(client, id);
     const numerosGuardados = cajasPrevias.map(c => Number(c.numCaja)).filter(n => Number.isInteger(n) && n > 0);
     const nextCaja = numerosGuardados.length ? Math.max(...numerosGuardados) + 1 : 1;
@@ -1880,13 +1882,14 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { numProceso, exportadora, csg, variedad, categoria, fecha, horaInicio, clientId, preferredCaja } = req.body || {};
+    const { numProceso, exportadora, csg, variedad, categoria, fecha, clientId, preferredCaja } = req.body || {};
     const { id: usuarioId, username } = req.usuarioCreacionProceso;
     const numero = Number(numProceso);
     if (!Number.isInteger(numero) || numero < 1) throw new Error('El número de proceso no es válido.');
     await client.query('SELECT pg_advisory_xact_lock($1)', [20261008]);
     const activos = await client.query(`
       SELECT p.id, p.num_proceso as "numProceso", p.estado, p.categoria,
+             p.hora_inicio AT TIME ZONE 'UTC' AS "horaInicio",
              (SELECT COUNT(*)::int FROM cajas c WHERE c.proceso_id = p.id) as "cajasGuardadas"
       FROM procesos p
       WHERE p.estado = 'En curso'
@@ -1897,7 +1900,7 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
       const error = new Error('Se detectó más de un proceso En curso. Deben regularizarse antes de continuar.');
       error.status = 409; error.code = 'MULTIPLES_PROCESOS_ACTIVOS'; throw error;
     }
-    let procesoId, esUnion = false, categoriaRegistrada = 'CAT-1';
+    let procesoId, horaInicio, esUnion = false, categoriaRegistrada = 'CAT-1';
     const activo = activos.rows[0] || null;
     if (activo) {
       if (Number(activo.numProceso) !== numero) {
@@ -1905,6 +1908,7 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
         error.status = 409; error.code = 'PROCESO_ACTIVO'; error.procesoActivo = activo; throw error;
       }
       procesoId = activo.id;
+      horaInicio = activo.horaInicio;
       categoriaRegistrada = activo.categoria; // Al unirse no modificar categoria del proceso.
       esUnion = true;
     } else {
@@ -1927,10 +1931,11 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
           (num_proceso, exportadora_id, huerto_id, variedad_id, estado, hora_inicio,
            fecha, parametros_snapshot, categoria)
         VALUES ($1, $2, $3, $4, 'En curso', $5, $6, $7::jsonb, $8)
-        RETURNING id, categoria
+        RETURNING id, categoria, hora_inicio AT TIME ZONE 'UTC' AS "horaInicio"
       `, [numero, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
-        horaInicio || new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), categoriaNueva]);
+        new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), categoriaNueva]);
       procesoId = insertRes.rows[0].id;
+      horaInicio = insertRes.rows[0].horaInicio;
       categoriaRegistrada = insertRes.rows[0].categoria;
     }
     const cajasNumRes = await client.query('SELECT num_caja FROM cajas WHERE proceso_id = $1 ORDER BY num_caja', [procesoId]);
@@ -1950,7 +1955,7 @@ app.post('/api/procesos/colaborativo/iniciar', autorizarCrearProceso, async (req
     const usuariosProceso = obtenerParticipantesProceso(procesoId);
     await client.query('COMMIT');
     if (!esUnion) console.info(`[EVAP] Planta ${PLANTA_ID}: usuario ${usuarioId} creó el proceso ${procesoId}`);
-    res.json({ success: true, procesoId, categoria: categoriaRegistrada, clientId: idCliente, nextCaja, nextCajaVisual,
+    res.json({ success: true, procesoId, horaInicio, categoria: categoriaRegistrada, clientId: idCliente, nextCaja, nextCajaVisual,
       cajasPrevias, esUnion, usuariosProceso, usuariosEnProceso: usuariosProceso.length,
       maxUsuarios: MAX_USUARIOS_PROCESO, mensaje: esUnion ? 'Te uniste al proceso exitosamente' : 'Proceso creado' });
   } catch (error) {
@@ -2317,7 +2322,7 @@ app.post('/api/procesos/colaborativo/descartar', async (req, res) => {
       limpiarSesionesProceso(id); limpiarReservasProceso(id);
       return res.json({ success: true, eliminado: true, cancelado: false, cajasGuardadas: 0 });
     }
-    await client.query(`UPDATE procesos SET estado = 'Cancelado', hora_fin = COALESCE(hora_fin, NOW()) WHERE id = $1`, [id]);
+    await client.query(`UPDATE procesos SET estado = 'Cancelado', hora_fin = $2 WHERE id = $1`, [id, new Date().toISOString()]);
     await reasociarTemperaturasPorProceso(client, id);
     await client.query('COMMIT');
     limpiarSesionesProceso(id); limpiarReservasProceso(id);
@@ -2331,7 +2336,7 @@ app.post('/api/procesos/colaborativo/finalizar', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { procesoId, estadoGlobal, horaFin, clientId, forzar } = req.body || {};
+    const { procesoId, estadoGlobal, clientId, forzar } = req.body || {};
     const id = Number(procesoId);
     if (!Number.isInteger(id) || id < 1) throw new Error('Proceso no válido.');
     await client.query('SELECT pg_advisory_xact_lock($1)', [20261008]);
@@ -2356,13 +2361,14 @@ app.post('/api/procesos/colaborativo/finalizar', async (req, res) => {
       return res.status(409).json({ error: `Hay ${otrosInspectores.length} usuario${otrosInspectores.length === 1 ? '' : 's'} actualmente en inspección.`,
         code: 'OTROS_INSPECTORES_ACTIVOS', inspectoresActivos: otrosInspectores.length });
     }
-    const updated = await client.query('UPDATE procesos SET estado = $1, hora_fin = $2 WHERE id = $3 AND estado = \'En curso\' RETURNING id',
-      [estadoGlobal, horaFin || new Date().toISOString(), id]);
+    const updated = await client.query(`UPDATE procesos SET estado = $1, hora_fin = $2
+      WHERE id = $3 AND estado = 'En curso' RETURNING id, hora_fin AT TIME ZONE 'UTC' AS "horaFin"`,
+      [estadoGlobal, new Date().toISOString(), id]);
     if (!updated.rows.length) { const error = new Error('El proceso ya no está en curso o no existe.'); error.status = 409; throw error; }
     await reasociarTemperaturasPorProceso(client, id);
     await client.query('COMMIT');
     limpiarSesionesProceso(id); limpiarReservasProceso(id);
-    res.json({ success: true, inspectoresDesconectados: otrosInspectores.length });
+    res.json({ success: true, horaFin: updated.rows[0].horaFin, inspectoresDesconectados: otrosInspectores.length });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     res.status(error.status || 500).json({ error: error.message, code: error.code });
@@ -2375,7 +2381,7 @@ app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin,
+    const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio,
       fecha, fotoLight, fotoDark, categoria } = req.body;
     const { id: usuarioId, username } = req.usuarioCreacionProceso;
     if (estado === 'En curso') {
@@ -2398,7 +2404,7 @@ app.post('/api/inspecciones', autorizarCrearProceso, async (req, res) => {
       RETURNING id, categoria
     `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id,
       varRes.rows[0].id, estado || 'Aprobado', horaInicio || null,
-      horaFin || null, fecha || null, JSON.stringify(parametrosSnapshot), fotoLight, fotoDark, categoriaNueva]);
+      new Date().toISOString(), fecha || null, JSON.stringify(parametrosSnapshot), fotoLight, fotoDark, categoriaNueva]);
     const procesoId = procRes.rows[0].id;
     for (const caja of cajas) {
       const frutosVal = caja.frutos === '' ? 0 : caja.frutos;
@@ -2428,7 +2434,7 @@ app.get('/api/inspecciones', async (req, res) => {
     const tiposActuales = crearMapaTipos(parametrosActuales);
     const procRes = await pool.query(`
       SELECT p.id, p.fecha, p.num_proceso as "numProceso", p.estado, p.categoria,
-        p.hora_inicio as "horaInicio", p.hora_fin as "horaFin",
+        p.hora_inicio AT TIME ZONE 'UTC' AS "horaInicio", p.hora_fin AT TIME ZONE 'UTC' AS "horaFin",
         p.parametros_snapshot as "parametrosSnapshot",
         (SELECT COUNT(*)::int FROM proceso_reanudaciones r WHERE r.proceso_id=p.id) AS "revisionReapertura",
         e.nombre as exportadora, h.csg, h.productor,
@@ -2524,7 +2530,7 @@ app.put('/api/inspecciones/:id', async (req, res) => {
     await client.query('BEGIN');
     const procesoId = Number(req.params.id);
     await verificarProcesoCerradoParaHistorial(client, procesoId, req.body?.revisionReapertura);
-    const { numProceso, exportadora, csg, variedad, estado, cajas, horaInicio, horaFin, fecha } = req.body;
+    const { numProceso, exportadora, csg, variedad, estado, cajas, fecha } = req.body;
     if (estado === 'En curso') throw Object.assign(new Error('Usa Retomar proceso para reabrir una inspeccion.'), { status: 409 });
     const categoriaEnviada = Object.prototype.hasOwnProperty.call(req.body || {}, 'categoria')
       ? validarCategoriaProceso(req.body.categoria) : null;
@@ -2535,12 +2541,11 @@ app.put('/api/inspecciones/:id', async (req, res) => {
       await client.query(`
         UPDATE procesos SET num_proceso = $1, exportadora_id = $2,
           huerto_id = $3, variedad_id = $4, estado = $5,
-          hora_inicio = COALESCE($7, hora_inicio), hora_fin = COALESCE($8, hora_fin),
-          fecha = COALESCE($9, fecha),
-          categoria = COALESCE($10::varchar, categoria)
+          fecha = COALESCE($7, fecha),
+          categoria = COALESCE($8::varchar, categoria)
         WHERE id = $6
       `, [numProceso, expRes.rows[0].id, huertoRes.rows[0].id, varRes.rows[0].id,
-        estado || 'Aprobado', procesoId, horaInicio || null, horaFin || null, fecha || null, categoriaEnviada]);
+        estado || 'Aprobado', procesoId, fecha || null, categoriaEnviada]);
     }
     await client.query('DELETE FROM caja_defectos WHERE caja_id IN (SELECT id FROM cajas WHERE proceso_id = $1)', [procesoId]);
     await client.query('DELETE FROM cajas WHERE proceso_id = $1', [procesoId]);
@@ -2591,7 +2596,8 @@ app.get('/api/procesos/:id/informe', async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT p.id AS proceso_id, p.num_proceso as "numProceso", p.fecha, p.categoria,
-        p.hora_inicio as "horaInicio", p.hora_fin as "horaFin",
+        p.hora_inicio AT TIME ZONE 'UTC' AS "horaInicio", p.hora_fin AT TIME ZONE 'UTC' AS "horaFin",
+        (SELECT COUNT(*)::int FROM proceso_reanudaciones r WHERE r.proceso_id=p.id) AS "revisionReapertura",
         h.nombre_huerto AS huerto, h.productor, h.csg,
         e.nombre AS exportadora, v.nombre as variedad,
         p.estado AS nota_estado, p.parametros_snapshot as "parametrosSnapshot",
